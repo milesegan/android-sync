@@ -145,11 +145,13 @@ git push origin main v0.2.0
 Only tags of the form `v1.2.3` start a release, and the workflow stops if the
 tag doesn't match the version in all three files. The
 [release workflow](.github/workflows/release.yaml) runs the tests, builds a
-universal app, signs and notarizes it, and publishes a GitHub release for the
-tag with the `.dmg` attached. It needs these repository secrets:
-`APPLE_CERTIFICATE` (the Developer ID Application certificate as a base64
-`.p12`), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`,
-`APPLE_PASSWORD` (an app-specific password) and `APPLE_TEAM_ID`.
+universal app, signs and notarizes it, attaches signed updater artifacts and
+`latest.json`, and publishes a GitHub release for the tag with the `.dmg`
+attached. It needs these repository secrets: `APPLE_CERTIFICATE` (the Developer
+ID Application certificate as a base64 `.p12`), `APPLE_CERTIFICATE_PASSWORD`,
+`APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD` (an app-specific
+password), `APPLE_TEAM_ID`, and `TAURI_SIGNING_PRIVATE_KEY` (the Tauri updater
+signing key matching `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`).
 
 ## How it's put together
 

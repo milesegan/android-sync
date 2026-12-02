@@ -60,6 +60,8 @@ impl SyncFailure {
 }
 
 const PROGRESS_EVENT: &str = "sync-progress";
+const CHECK_FOR_UPDATES_EVENT: &str = "check-for-updates";
+const CHECK_FOR_UPDATES_MENU_ID: &str = "check-for-updates";
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(100);
 #[cfg(target_os = "macos")]
 const QUIT_MENU_ID: &str = "quit-android-sync";
@@ -293,6 +295,12 @@ pub fn run() {
         .manage(Mutex::new(SyncState::default()))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_process::init());
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+
+    let builder = builder
         // The window starts hidden so it does not flash a light background in
         // dark mode before the page has painted.
         .on_page_load(|webview, payload| {
@@ -300,38 +308,21 @@ pub fn run() {
                 let _ = webview.window().show();
             }
         })
+        .menu(build_menu)
+        .on_menu_event(|app, event| {
+            if event.id() == CHECK_FOR_UPDATES_MENU_ID {
+                let _ = app.emit(CHECK_FOR_UPDATES_EVENT, ());
+            }
+            #[cfg(target_os = "macos")]
+            if event.id() == QUIT_MENU_ID {
+                app.exit(0);
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             sync_folders,
             cancel_sync,
             kill_adb_process
         ]);
-
-    #[cfg(target_os = "macos")]
-    let builder = builder
-        .menu(|app| {
-            use tauri::menu::{Menu, MenuItem, MenuItemKind};
-
-            let menu = Menu::default(app)?;
-            if let Some(MenuItemKind::Submenu(app_menu)) = menu.items()?.first() {
-                // Cocoa's default Quit action terminates without a Tauri ExitRequested event.
-                if let Some(last_index) = app_menu.items()?.len().checked_sub(1) {
-                    app_menu.remove_at(last_index)?;
-                    app_menu.append(&MenuItem::with_id(
-                        app,
-                        QUIT_MENU_ID,
-                        format!("Quit {}", app.package_info().name),
-                        true,
-                        Some("Cmd+Q"),
-                    )?)?;
-                }
-            }
-            Ok(menu)
-        })
-        .on_menu_event(|app, event| {
-            if event.id() == QUIT_MENU_ID {
-                app.exit(0);
-            }
-        });
 
     builder
         .build(tauri::generate_context!())
@@ -362,6 +353,56 @@ pub fn run() {
             }
             _ => {}
         });
+}
+
+fn build_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    use tauri::menu::{Menu, MenuItem};
+
+    let menu = Menu::default(app)?;
+    let check_updates = MenuItem::with_id(
+        app,
+        CHECK_FOR_UPDATES_MENU_ID,
+        "Check for Updates…",
+        true,
+        None::<&str>,
+    )?;
+
+    #[cfg(target_os = "macos")]
+    {
+        use tauri::menu::MenuItemKind;
+
+        if let Some(MenuItemKind::Submenu(app_menu)) = menu.items()?.first() {
+            let insert_at = usize::from(!app_menu.items()?.is_empty());
+            app_menu.insert(&check_updates, insert_at)?;
+
+            // Cocoa's default Quit action terminates without a Tauri ExitRequested event.
+            if let Some(last_index) = app_menu.items()?.len().checked_sub(1) {
+                app_menu.remove_at(last_index)?;
+                app_menu.append(&MenuItem::with_id(
+                    app,
+                    QUIT_MENU_ID,
+                    format!("Quit {}", app.package_info().name),
+                    true,
+                    Some("Cmd+Q"),
+                )?)?;
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        use tauri::menu::{PredefinedMenuItem, HELP_SUBMENU_ID};
+
+        if let Some(help_menu) = menu
+            .get(HELP_SUBMENU_ID)
+            .and_then(|item| item.as_submenu().cloned())
+        {
+            help_menu.prepend(&PredefinedMenuItem::separator(app)?)?;
+            help_menu.prepend(&check_updates)?;
+        }
+    }
+
+    Ok(menu)
 }
 
 #[tauri::command]

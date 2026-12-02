@@ -29,6 +29,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "createUpdaterArtifacts": true,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -38,6 +39,14 @@
     ],
     "macOS": {
       "minimumSystemVersion": "11.0"
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDk0NTY3ODA5N0UxNzQxN0IKUldSN1FSZCtDWGhXbFBIenBYbStuYytpYUtPQ3hGZ096YXlOV1RpYUtlRUs5WTdrREpUNnJIcHcK",
+      "endpoints": [
+        "https://github.com/milesegan/android-sync/releases/latest/download/latest.json"
+      ]
     }
   }
 }

@@ -29,9 +29,10 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         run: |
           missing=0
-          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID TAURI_SIGNING_PRIVATE_KEY; do
             if [ -z "${!name}" ]; then
               echo "::error::Missing repository secret ${name}"
               missing=1
@@ -82,6 +83,7 @@ jobs:
         id: tauri
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -94,8 +96,67 @@ jobs:
           releaseBody: "Download the .dmg below, open it, and drag Android Sync to Applications. Works on Apple silicon and Intel Macs."
           releaseDraft: true
           prerelease: false
+          uploadUpdaterJson: true
           tauriScript: pnpm tauri
           args: --target universal-apple-darwin
+
+      - name: verify updater manifest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ steps.tauri.outputs.releaseId }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RELEASE_ID}" ]; then
+            echo "tauri-action did not report a release id"
+            exit 1
+          fi
+          asset_id="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets" --jq '[.[] | select(.name == "latest.json")][0].id // empty')"
+          if [ -z "${asset_id}" ]; then
+            echo "::error::latest.json was not uploaded to the draft release"
+            exit 1
+          fi
+          gh api -H "Accept: application/octet-stream" "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" > latest.json
+          status=0
+          python3 - <<'PY' || status=$?
+          import json, sys
+
+          with open("latest.json", "r", encoding="utf-8") as f:
+              manifest = json.load(f)
+
+          platforms = manifest.get("platforms", {})
+          mac_entry = (
+              platforms.get("darwin-aarch64")
+              or platforms.get("darwin-x86_64")
+              or platforms.get("darwin-universal")
+          )
+          if not mac_entry or not mac_entry.get("url") or not mac_entry.get("signature"):
+              print("latest.json is missing a signed macOS platform entry:", manifest, file=sys.stderr)
+              sys.exit(1)
+
+          changed = False
+          for key in ("darwin-aarch64", "darwin-x86_64"):
+              if key not in platforms:
+                  platforms[key] = dict(mac_entry)
+                  changed = True
+
+          if changed:
+              with open("latest.json", "w", encoding="utf-8") as f:
+                  json.dump(manifest, f, indent=2)
+              print("patched latest.json to include both darwin-aarch64 and darwin-x86_64")
+              sys.exit(10)
+          print("latest.json includes both darwin-aarch64 and darwin-x86_64")
+          PY
+          if [ "$status" -eq 10 ]; then
+            gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}"
+            upload_url="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --jq '.upload_url' | sed 's/{?name,label}//')"
+            curl -fsSL -X POST \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Content-Type: application/json" \
+              --data-binary @latest.json \
+              "${upload_url}?name=latest.json" > /dev/null
+          elif [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
 
       - name: publish release
         env:

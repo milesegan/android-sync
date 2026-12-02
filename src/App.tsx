@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { homeDir } from "@tauri-apps/api/path";
-import { open } from "@tauri-apps/plugin-dialog";
+import { confirm, message, open } from "@tauri-apps/plugin-dialog";
+import { relaunch } from "@tauri-apps/plugin-process";
+import { check } from "@tauri-apps/plugin-updater";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import "./App.css";
 
@@ -60,11 +63,22 @@ type Outcome =
   | { kind: "adb_blocked"; message: string }
   | { kind: "error"; message: string };
 
+type UpdateStatus = {
+  version: string;
+  downloaded: number;
+  total: number;
+  installing: boolean;
+};
+
 const LOCAL_PATH_STORAGE_KEY = "android-sync:lastLocalPath";
 const DEVICE_PATH_STORAGE_KEY = "android-sync:lastDevicePath";
 const DELETE_EXTRA_STORAGE_KEY = "android-sync:deleteExtra";
 const DEFAULT_DEVICE_PATH = "/sdcard/AndroidSync";
 const PROGRESS_EVENT = "sync-progress";
+const CHECK_FOR_UPDATES_EVENT = "check-for-updates";
+const UPDATE_CHECK_TIMEOUT_MS = 30_000;
+
+let updateCheckPromise: Promise<void> | undefined;
 
 const PHASE_HEADINGS: Record<SyncPhase, string> = {
   scanning: "Scanning files",
@@ -116,13 +130,22 @@ const writeStored = (key: string, value: string) => {
   }
 };
 
+const getErrorMessage = (err: unknown): string => {
+  if (typeof err === "string") return err;
+  if (err instanceof Error) return err.message;
+  if (err && typeof err === "object" && "message" in err && typeof err.message === "string") {
+    return err.message;
+  }
+  return String(err);
+};
+
 const toFailure = (err: unknown): SyncFailure => {
   if (err && typeof err === "object" && "kind" in err) {
     return err as SyncFailure;
   }
   return {
     kind: "failed",
-    message: err instanceof Error ? err.message : String(err),
+    message: getErrorMessage(err),
   };
 };
 
@@ -158,10 +181,15 @@ function App() {
   const [syncing, setSyncing] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [killingAdb, setKillingAdb] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [progress, setProgress] = useState<SyncProgress | null>(null);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [home, setHome] = useState<string | null>(null);
   const devicePathInput = useRef<HTMLInputElement>(null);
+  const busyRef = useRef(false);
+
+  const updating = updateStatus !== null;
+  busyRef.current = syncing || killingAdb;
 
   useEffect(() => writeStored(LOCAL_PATH_STORAGE_KEY, localPath), [localPath]);
   useEffect(() => writeStored(DEVICE_PATH_STORAGE_KEY, devicePath), [devicePath]);
@@ -196,6 +224,172 @@ function App() {
       unlisten?.();
     };
   }, []);
+
+  const checkForUpdates = useCallback(async ({ notifyWhenCurrent = false } = {}) => {
+    if (updateCheckPromise) {
+      return updateCheckPromise;
+    }
+
+    const run = (async () => {
+      if (busyRef.current) {
+        if (notifyWhenCurrent) {
+          await message("Finish or cancel the current sync before checking for updates.", {
+            title: "Android Sync Update",
+            kind: "info",
+          });
+        }
+        return;
+      }
+
+      const update = await check({ timeout: UPDATE_CHECK_TIMEOUT_MS });
+      if (!update) {
+        if (notifyWhenCurrent) {
+          const currentVersion = await getVersion();
+          await message(
+            `Current version: ${currentVersion}\nLatest version: ${currentVersion}\n\nAndroid Sync is already up to date.`,
+            { title: "Android Sync Update", kind: "info" }
+          );
+        }
+        return;
+      }
+
+      try {
+        if (busyRef.current) {
+          return;
+        }
+
+        const updateNotes = update.body ? `\n\n${update.body}` : "";
+        const shouldInstall = await confirm(
+          `Current version: ${update.currentVersion}\nLatest version: ${update.version}\n\nInstall this update now?${updateNotes}`,
+          {
+            title: "Android Sync Update",
+            kind: "info",
+            okLabel: "Install Update",
+            cancelLabel: "Later",
+          }
+        );
+
+        if (!shouldInstall || busyRef.current) {
+          return;
+        }
+
+        let downloaded = 0;
+        let contentLength = 0;
+        let shownStep = -1;
+
+        setOutcome(null);
+        setUpdateStatus({
+          version: update.version,
+          downloaded: 0,
+          total: 0,
+          installing: false,
+        });
+
+        try {
+          await update.downloadAndInstall((event) => {
+            switch (event.event) {
+              case "Started":
+                contentLength = event.data.contentLength ?? 0;
+                setUpdateStatus({
+                  version: update.version,
+                  downloaded,
+                  total: contentLength,
+                  installing: false,
+                });
+                break;
+              case "Progress": {
+                downloaded += event.data.chunkLength;
+                const step =
+                  contentLength > 0
+                    ? Math.floor((downloaded / contentLength) * 100)
+                    : Math.floor(downloaded / 1_000_000);
+                if (step !== shownStep) {
+                  shownStep = step;
+                  setUpdateStatus({
+                    version: update.version,
+                    downloaded,
+                    total: contentLength,
+                    installing: false,
+                  });
+                }
+                break;
+              }
+              case "Finished":
+                setUpdateStatus({
+                  version: update.version,
+                  downloaded,
+                  total: contentLength,
+                  installing: true,
+                });
+                break;
+            }
+          });
+        } catch (err) {
+          setUpdateStatus(null);
+          setOutcome({
+            kind: "error",
+            message: `Update failed: ${getErrorMessage(err)}`,
+          });
+          return;
+        }
+
+        try {
+          await relaunch();
+        } catch (err) {
+          setUpdateStatus(null);
+          setOutcome({
+            kind: "error",
+            message: `Update installed, but Android Sync could not restart: ${getErrorMessage(err)}. Quit and reopen Android Sync to finish.`,
+          });
+        }
+      } finally {
+        await update.close().catch(() => {});
+      }
+    })().finally(() => {
+      updateCheckPromise = undefined;
+    });
+
+    updateCheckPromise = run;
+    return run;
+  }, []);
+
+  useEffect(() => {
+    checkForUpdates().catch((err) => {
+      console.warn("Unable to check for updates on launch:", err);
+    });
+  }, [checkForUpdates]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: UnlistenFn | null = null;
+
+    listen(CHECK_FOR_UPDATES_EVENT, () => {
+      if (updateCheckPromise) {
+        return;
+      }
+      checkForUpdates({ notifyWhenCurrent: true }).catch((err) => {
+        void message(`Could not check for updates: ${getErrorMessage(err)}`, {
+          title: "Android Sync Update",
+          kind: "error",
+        });
+      });
+    })
+      .then((fn) => {
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch((eventError) => {
+        console.warn("Unable to listen for update check events:", eventError);
+      });
+
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [checkForUpdates]);
 
   const hasLocalPath = localPath.trim().length > 0;
   const hasDevicePath = devicePath.trim().length > 0;
@@ -247,26 +441,26 @@ function App() {
   }, [deleteExtra, devicePath, dryRun, localPath]);
 
   const startSync = useCallback(async () => {
-    if (syncing || killingAdb || !hasLocalPath || !hasDevicePath) return;
+    if (syncing || killingAdb || updating || !hasLocalPath || !hasDevicePath) return;
     await runSync();
-  }, [hasDevicePath, hasLocalPath, killingAdb, runSync, syncing]);
+  }, [hasDevicePath, hasLocalPath, killingAdb, runSync, syncing, updating]);
 
   const killAdbAndRetry = useCallback(async () => {
-    if (syncing || killingAdb || !hasLocalPath || !hasDevicePath) return;
+    if (syncing || killingAdb || updating || !hasLocalPath || !hasDevicePath) return;
     setKillingAdb(true);
     try {
       await invoke("kill_adb_process");
     } catch (err) {
       setOutcome({
         kind: "error",
-        message: err instanceof Error ? err.message : String(err),
+        message: getErrorMessage(err),
       });
       setKillingAdb(false);
       return;
     }
     setKillingAdb(false);
     await runSync();
-  }, [hasDevicePath, hasLocalPath, killingAdb, runSync, syncing]);
+  }, [hasDevicePath, hasLocalPath, killingAdb, runSync, syncing, updating]);
 
   const cancelSync = useCallback(async () => {
     setStopping(true);
@@ -282,7 +476,7 @@ function App() {
 
   return (
     <main className="app">
-      <fieldset className="settings" disabled={syncing || killingAdb}>
+      <fieldset className="settings" disabled={syncing || killingAdb || updating}>
         <legend className="visually-hidden">Sync settings</legend>
 
         <div className="route">
@@ -368,7 +562,9 @@ function App() {
       </fieldset>
 
       <section className="bottom">
-        {syncing ? (
+        {updateStatus ? (
+          <UpdatingPanel status={updateStatus} />
+        ) : syncing ? (
           <SyncingPanel
             progress={progress}
             devicePath={devicePath}
@@ -553,6 +749,55 @@ function SyncingPanel({
         disabled={stopping}
       >
         {stopping ? "Stopping…" : "Cancel"}
+      </button>
+    </>
+  );
+}
+
+function UpdatingPanel({ status }: { status: UpdateStatus }) {
+  const percent =
+    status.total > 0 ? Math.min(100, Math.floor((status.downloaded / status.total) * 100)) : null;
+  const heading = status.installing
+    ? `Installing ${status.version}`
+    : `Downloading ${status.version}`;
+  const detail = status.installing
+    ? "Installing, Android Sync will restart…"
+    : percent !== null
+      ? `${formatBytes(status.downloaded)} of ${formatBytes(status.total)}`
+      : status.downloaded > 0
+        ? formatBytes(status.downloaded)
+        : "Starting download…";
+  const indeterminate = !status.installing && percent === null;
+  const barPercent = status.installing ? 100 : percent;
+
+  return (
+    <>
+      <div className="bottom__body">
+        <div className="progress" role="status" aria-live="polite">
+          <div className="progress__header">
+            <span className="progress__heading">{heading}</span>
+            {percent !== null && !status.installing && (
+              <span className="progress__percent">{percent}%</span>
+            )}
+          </div>
+          <div
+            className={`progress__track${indeterminate ? " progress__track--indeterminate" : ""}`}
+            role="progressbar"
+            aria-label={heading}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={barPercent ?? undefined}
+          >
+            <div
+              className="progress__fill"
+              style={barPercent === null ? undefined : { width: `${barPercent}%` }}
+            />
+          </div>
+          <p className="progress__detail">{detail}</p>
+        </div>
+      </div>
+      <button type="button" className="button button--secondary" disabled>
+        {status.installing ? "Restarting…" : "Updating…"}
       </button>
     </>
   );
