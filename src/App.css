@@ -368,9 +368,14 @@ input {
   color: var(--on-accent);
 }
 
-.button--primary:hover {
+.button--primary:hover:not(:disabled) {
   border-color: var(--accent-hover);
   background: var(--accent-hover);
+}
+
+.button--primary:disabled {
+  color: var(--on-accent);
+  opacity: 0.6;
 }
 
 .button--secondary {

@@ -1,4 +1,5 @@
 mod adb_key;
+mod adb_process;
 mod media_store;
 
 use adb_client::usb::{find_all_connected_adb_devices, ADBUSBDevice};
@@ -41,6 +42,9 @@ enum SyncFailure {
         files_deleted: usize,
         processed_files: usize,
         total_files: usize,
+    },
+    AdbBlocked {
+        message: String,
     },
     Failed {
         message: String,
@@ -296,7 +300,11 @@ pub fn run() {
                 let _ = webview.window().show();
             }
         })
-        .invoke_handler(tauri::generate_handler![sync_folders, cancel_sync]);
+        .invoke_handler(tauri::generate_handler![
+            sync_folders,
+            cancel_sync,
+            kill_adb_process
+        ]);
 
     #[cfg(target_os = "macos")]
     let builder = builder
@@ -398,6 +406,9 @@ async fn sync_folders(
                 processed_files: progress.processed_files,
                 total_files: progress.total_files,
             },
+            SyncError::AdbProcessRunning => SyncFailure::AdbBlocked {
+                message: error.to_string(),
+            },
             error => SyncFailure::failed(error.to_string()),
         })
     })
@@ -418,6 +429,24 @@ async fn sync_folders(
 #[tauri::command]
 fn cancel_sync(state: State<'_, Mutex<SyncState>>) {
     state.lock().unwrap().cancel();
+}
+
+/// Stops any existing `adb` server/process so Android Sync can claim USB.
+#[tauri::command]
+async fn kill_adb_process(state: State<'_, Mutex<SyncState>>) -> Result<(), String> {
+    {
+        let state = state.lock().unwrap();
+        if state.exiting {
+            return Err("Android Sync is closing.".into());
+        }
+        if state.active.is_some() {
+            return Err("Cannot stop adb while a sync is running.".into());
+        }
+    }
+
+    tauri::async_runtime::spawn_blocking(adb_process::kill_adb_processes)
+        .await
+        .map_err(|e| format!("Failed to stop the existing adb process: {e}"))?
 }
 
 fn perform_sync(
@@ -1110,8 +1139,21 @@ fn open_device(
                 thread::sleep(Duration::from_millis(100));
                 retries -= 1;
             }
-            Err(error) => return Err(SyncError::AdbConnection(error)),
+            Err(error) => {
+                return Err(classify_connection_error(error, adb_process::is_adb_running));
+            }
         }
+    }
+}
+
+fn classify_connection_error(
+    error: RustADBError,
+    is_adb_running: impl FnOnce() -> bool,
+) -> SyncError {
+    if is_usb_claimed_elsewhere(&error) && is_adb_running() {
+        SyncError::AdbProcessRunning
+    } else {
+        SyncError::AdbConnection(error)
     }
 }
 
@@ -1120,7 +1162,8 @@ fn open_device(
 fn is_usb_claimed_elsewhere(error: &RustADBError) -> bool {
     matches!(
         error,
-        RustADBError::DeviceBusy | RustADBError::UsbError(rusb::Error::Access)
+        RustADBError::DeviceBusy
+            | RustADBError::UsbError(rusb::Error::Busy | rusb::Error::Access)
     )
 }
 
@@ -1176,6 +1219,7 @@ enum SyncError {
     Usb(rusb::Error),
     AdbKey(io::Error),
     AppData(tauri::Error),
+    AdbProcessRunning,
     AdbConnection(RustADBError),
     AdbOperation(&'static str, RustADBError),
     FileSync(String, Box<SyncError>),
@@ -1205,6 +1249,10 @@ impl std::fmt::Display for SyncError {
             SyncError::Usb(err) => write!(f, "USB error: {err}"),
             SyncError::AdbKey(err) => write!(f, "Could not prepare the USB debugging key. {err}"),
             SyncError::AppData(err) => write!(f, "Could not find the app data folder. {err}"),
+            SyncError::AdbProcessRunning => write!(
+                f,
+                "An existing adb process is using the Android USB debugging connection. Kill it to continue."
+            ),
             SyncError::AdbConnection(RustADBError::UsbError(rusb::Error::Timeout)) => write!(
                 f,
                 "Android did not respond while connecting over USB. {USB_AUTHORIZATION_HELP}"
@@ -1319,10 +1367,30 @@ mod tests {
 
     #[test]
     fn usb_access_denied_explains_the_other_app() {
-        for error in [RustADBError::DeviceBusy, RustADBError::UsbError(rusb::Error::Access)] {
+        for error in [
+            RustADBError::DeviceBusy,
+            RustADBError::UsbError(rusb::Error::Busy),
+            RustADBError::UsbError(rusb::Error::Access),
+        ] {
             let message = SyncError::AdbConnection(error).to_string();
             assert!(message.starts_with("Another app is using"), "{message}");
         }
+    }
+
+    #[test]
+    fn classifies_claimed_usb_as_adb_process_only_when_adb_is_running() {
+        assert!(matches!(
+            classify_connection_error(RustADBError::UsbError(rusb::Error::Access), || true),
+            SyncError::AdbProcessRunning
+        ));
+        assert!(matches!(
+            classify_connection_error(RustADBError::DeviceBusy, || false),
+            SyncError::AdbConnection(RustADBError::DeviceBusy)
+        ));
+        assert!(matches!(
+            classify_connection_error(RustADBError::UsbError(rusb::Error::Timeout), || true),
+            SyncError::AdbConnection(RustADBError::UsbError(rusb::Error::Timeout))
+        ));
     }
 
     fn local_plan(root: &str, files: &[&str], dirs: &[&str], skipped: &[&str]) -> LocalSyncPlan {
@@ -1448,6 +1516,12 @@ mod tests {
         })
         .unwrap();
         assert_eq!(value["kind"], "cancelled");
+        let value = serde_json::to_value(SyncFailure::AdbBlocked {
+            message: "adb running".into(),
+        })
+        .unwrap();
+        assert_eq!(value["kind"], "adb_blocked");
+        assert_eq!(value["message"], "adb running");
         let value = serde_json::to_value(SyncFailure::failed("boom")).unwrap();
         assert_eq!(value["kind"], "failed");
         assert_eq!(value["message"], "boom");

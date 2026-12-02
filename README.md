@@ -93,7 +93,7 @@ Otherwise it creates its own key in the app's data folder and keeps reusing it.
 | *Multiple Android devices detected* | Unplug all but one phone. |
 | *Android is waiting for USB debugging approval* or *Android did not respond* | Unlock the phone and tap **Allow** on the prompt. If no prompt appears, reconnect the cable and try again. |
 | *Deleting extra files isn't allowed in …* | The phone folder is the top of shared storage or another system folder. Choose a folder inside it, for example `/sdcard/Music`, or turn off **Delete extra files**. |
-| *Another app is using the Android USB debugging connection* | Only one program can use the phone's debugging connection at a time. Quit Android Studio, scrcpy and similar tools, and stop any running ADB server with `adb kill-server`. |
+| *USB connection busy* / *Another app is using the Android USB debugging connection* | Only one program can use the phone's debugging connection at a time. When an existing `adb` process is running, press **Kill adb and sync** to stop it automatically; otherwise quit Android Studio, scrcpy and similar tools. |
 
 ## Building from source
 

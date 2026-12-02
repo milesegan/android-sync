@@ -33,6 +33,7 @@ type SyncFailure =
       processed_files: number;
       total_files: number;
     }
+  | { kind: "adb_blocked"; message: string }
   | { kind: "failed"; message: string };
 
 type StoppedInfo = Extract<SyncFailure, { kind: "cancelled" }>;
@@ -56,6 +57,7 @@ type SyncProgress = {
 type Outcome =
   | { kind: "complete"; summary: SyncSummary }
   | { kind: "stopped"; info: StoppedInfo }
+  | { kind: "adb_blocked"; message: string }
   | { kind: "error"; message: string };
 
 const LOCAL_PATH_STORAGE_KEY = "android-sync:lastLocalPath";
@@ -155,6 +157,7 @@ function App() {
   );
   const [syncing, setSyncing] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [killingAdb, setKillingAdb] = useState(false);
   const [progress, setProgress] = useState<SyncProgress | null>(null);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [home, setHome] = useState<string | null>(null);
@@ -214,8 +217,7 @@ function App() {
     }
   }, [localPath]);
 
-  const startSync = useCallback(async () => {
-    if (syncing || !hasLocalPath || !hasDevicePath) return;
+  const runSync = useCallback(async () => {
     setSyncing(true);
     setStopping(false);
     setOutcome(null);
@@ -233,14 +235,38 @@ function App() {
       setOutcome(
         failure.kind === "cancelled"
           ? { kind: "stopped", info: failure }
-          : { kind: "error", message: failure.message }
+          : failure.kind === "adb_blocked"
+            ? { kind: "adb_blocked", message: failure.message }
+            : { kind: "error", message: failure.message }
       );
     } finally {
       setSyncing(false);
       setStopping(false);
       setProgress(null);
     }
-  }, [deleteExtra, devicePath, dryRun, hasDevicePath, hasLocalPath, localPath, syncing]);
+  }, [deleteExtra, devicePath, dryRun, localPath]);
+
+  const startSync = useCallback(async () => {
+    if (syncing || killingAdb || !hasLocalPath || !hasDevicePath) return;
+    await runSync();
+  }, [hasDevicePath, hasLocalPath, killingAdb, runSync, syncing]);
+
+  const killAdbAndRetry = useCallback(async () => {
+    if (syncing || killingAdb || !hasLocalPath || !hasDevicePath) return;
+    setKillingAdb(true);
+    try {
+      await invoke("kill_adb_process");
+    } catch (err) {
+      setOutcome({
+        kind: "error",
+        message: err instanceof Error ? err.message : String(err),
+      });
+      setKillingAdb(false);
+      return;
+    }
+    setKillingAdb(false);
+    await runSync();
+  }, [hasDevicePath, hasLocalPath, killingAdb, runSync, syncing]);
 
   const cancelSync = useCallback(async () => {
     setStopping(true);
@@ -256,7 +282,7 @@ function App() {
 
   return (
     <main className="app">
-      <fieldset className="settings" disabled={syncing}>
+      <fieldset className="settings" disabled={syncing || killingAdb}>
         <legend className="visually-hidden">Sync settings</legend>
 
         <div className="route">
@@ -355,6 +381,15 @@ function App() {
             <div className="bottom__body">
               {outcome?.kind === "complete" && <CompletePanel summary={outcome.summary} />}
               {outcome?.kind === "stopped" && <StoppedNotice info={outcome.info} />}
+              {outcome?.kind === "adb_blocked" && (
+                <div className="notice notice--warning" role="alert">
+                  <AlertIcon />
+                  <div>
+                    <p className="notice__title">USB connection busy</p>
+                    <p className="notice__text">{outcome.message}</p>
+                  </div>
+                </div>
+              )}
               {outcome?.kind === "error" && (
                 <div className="notice notice--danger" role="alert">
                   <AlertIcon />
@@ -383,6 +418,19 @@ function App() {
                 onClick={() => devicePathInput.current?.focus()}
               >
                 Enter phone folder
+              </button>
+            ) : outcome?.kind === "adb_blocked" ? (
+              <button
+                type="button"
+                className="button button--primary"
+                onClick={killAdbAndRetry}
+                disabled={killingAdb}
+              >
+                {killingAdb
+                  ? "Killing adb…"
+                  : dryRun
+                    ? "Kill adb and preview"
+                    : "Kill adb and sync"}
               </button>
             ) : (
               <button type="button" className="button button--primary" onClick={startSync}>
