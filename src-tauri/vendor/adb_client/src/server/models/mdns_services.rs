@@ -6,7 +6,8 @@ use std::{fmt::Display, str::FromStr};
 use crate::RustADBError;
 
 static MDNS_SERVICES_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new("^(\\S+)\t(\\S+)\t([\\d\\.]+:\\d+)\n?$").expect("Cannot build mdns services regex")
+    Regex::new("^([^\t]+)\t([^\t]+)\t([\\d\\.]+:\\d+)\n?$")
+        .expect("Cannot build mdns services regex")
 });
 
 /// Represents MDNS Services
@@ -60,5 +61,55 @@ impl TryFrom<&[u8]> for MDNSServices {
                     .to_vec(),
             )?)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    use crate::server::MDNSServices;
+
+    #[test]
+    fn test_mdns_services_parsing() {
+        let inputs = [
+            (
+                "adb-DEVICE-DEV\t_adb-tls-connect._tcp\t192.168.1.42:37123",
+                "adb-DEVICE-DEV",
+                "_adb-tls-connect._tcp",
+                SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 42), 37123),
+            ),
+            (
+                "adb-DEVICE-DEV (2)\t_adb-tls-pairing._tcp\t10.0.0.7:40001\n",
+                "adb-DEVICE-DEV (2)",
+                "_adb-tls-pairing._tcp",
+                SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 7), 40001),
+            ),
+        ];
+
+        for (input, service_name, reg_type, socket_v4) in inputs {
+            let service = MDNSServices::try_from(input.as_bytes())
+                .unwrap_or_else(|e| panic!("cannot parse {input:?}: {e}"));
+            assert_eq!(service.service_name, service_name);
+            assert_eq!(service.reg_type, reg_type);
+            assert_eq!(service.socket_v4, socket_v4);
+        }
+    }
+
+    #[test]
+    fn test_mdns_services_parsing_invalid() {
+        let inputs = [
+            "",
+            "adb-DEVICE-DEV _adb-tls-connect._tcp 192.168.1.42:37123",
+            "adb-DEVICE-DEV\t_adb-tls-connect._tcp",
+            "\t_adb-tls-connect._tcp\t192.168.1.42:37123",
+        ];
+
+        for input in inputs {
+            assert!(
+                MDNSServices::try_from(input.as_bytes()).is_err(),
+                "{input:?} should not be parsed"
+            );
+        }
     }
 }

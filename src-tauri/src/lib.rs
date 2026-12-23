@@ -1567,4 +1567,26 @@ mod tests {
         assert_eq!(value["kind"], "failed");
         assert_eq!(value["message"], "boom");
     }
+
+    #[test]
+    fn reports_pending_usb_authorization_and_handshake_timeouts() {
+        assert!(is_pending_usb_authorization(
+            &RustADBError::WrongResponseReceived("AUTH".into(), "CNXN".into())
+        ));
+        assert!(!is_pending_usb_authorization(
+            &RustADBError::WrongResponseReceived("CNXN".into(), "AUTH".into())
+        ));
+        assert!(is_pending_usb_authorization(&RustADBError::ADBRequestFailed(
+            "Open session failed: got AUTH in response instead of OKAY".into()
+        )));
+
+        for error in [
+            RustADBError::WrongResponseReceived("AUTH".into(), "CNXN".into()),
+            RustADBError::UsbError(rusb::Error::Timeout),
+            RustADBError::IOError(io::Error::from(io::ErrorKind::TimedOut)),
+        ] {
+            let message = SyncError::AdbConnection(error).to_string();
+            assert!(message.contains(USB_AUTHORIZATION_HELP), "{message}");
+        }
+    }
 }

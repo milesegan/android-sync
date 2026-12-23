@@ -9,6 +9,15 @@ pub enum RustADBError {
     /// Indicates that an error occurred with I/O.
     #[error(transparent)]
     IOError(#[from] std::io::Error),
+    /// Indicates that ADB server cannot be started
+    #[error("cannot start adb server using `{path}`: {source}")]
+    CannotStartServer {
+        /// Path of the `adb` binary used to start the server
+        path: String,
+        /// Underlying error
+        #[source]
+        source: std::io::Error,
+    },
     /// Indicates that an error occurred during ADB shell v2 parsing.
     #[error("ADB shell v2 parsing error: {0}")]
     ADBShellV2ParseError(String),
@@ -151,5 +160,20 @@ pub enum RustADBError {
 impl<T> From<std::sync::PoisonError<T>> for RustADBError {
     fn from(_err: std::sync::PoisonError<T>) -> Self {
         Self::PoisonError
+    }
+}
+
+impl RustADBError {
+    /// The error is a timeout.
+    pub(crate) fn is_timeout(&self) -> bool {
+        match self {
+            Self::IOError(e) => matches!(
+                e.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ),
+            #[cfg(feature = "usb")]
+            Self::UsbError(rusb::Error::Timeout) => true,
+            _ => false,
+        }
     }
 }

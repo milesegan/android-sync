@@ -8,6 +8,7 @@ use byteorder::ReadBytesExt;
 use crate::{
     ADBDeviceExt, ADBListItemType, Result, RustADBError,
     models::{ADBCommand, ADBLocalCommand, AdbStatResponse, HostFeatures, RemountInfo},
+    server::TCPServerTransport,
 };
 
 use super::ADBServerDevice;
@@ -38,35 +39,33 @@ impl TryFrom<u8> for ShellChannel {
 }
 
 impl ADBDeviceExt for ADBServerDevice {
+    // Inherent methods are called with `Self::`, as these ones would otherwise call themselves
     fn shell_command(
-        &mut self,
-        command: &dyn AsRef<str>,
+        &self,
+        command: &str,
         stdout: Option<&mut dyn Write>,
         stderr: Option<&mut dyn Write>,
     ) -> Result<Option<u8>> {
-        let supported_features = self.host_features();
-        let use_shell_v2 = supported_features.is_ok_and(|features| {
-            features.contains(&HostFeatures::ShellV2) || features.contains(&HostFeatures::Cmd)
-        });
+        let use_shell_v2 = self.supports_shell_v2();
 
-        self.set_serial_transport()?;
+        let transport = self.connect_to_device()?;
 
         if use_shell_v2 {
-            self.shell_command_v2(command, stdout, stderr)
+            Self::shell_command_v2(&transport, command, stdout, stderr)
         } else {
-            self.shell_command_v1(command, stdout)
+            Self::shell_command_v1(&transport, command, stdout)
         }
     }
 
     #[inline]
-    fn stat(&mut self, remote_path: &dyn AsRef<str>) -> Result<AdbStatResponse> {
-        self.stat(remote_path.as_ref())
+    fn stat(&self, remote_path: &str) -> Result<AdbStatResponse> {
+        Self::stat(self, remote_path)
     }
 
     fn exec(
-        &mut self,
+        &self,
         command: &str,
-        reader: &mut dyn Read,
+        reader: Box<dyn Read + Send>,
         writer: Box<dyn Write + Send>,
     ) -> Result<()> {
         self.bidirectional_session(
@@ -76,70 +75,106 @@ impl ADBDeviceExt for ADBServerDevice {
         )
     }
 
-    fn shell(&mut self, reader: &mut dyn Read, writer: Box<dyn Write + Send>) -> Result<()> {
-        self.bidirectional_session(&ADBCommand::Local(ADBLocalCommand::Shell), reader, writer)
+    fn shell(&self, reader: Box<dyn Read + Send>, writer: Box<dyn Write + Send>) -> Result<()> {
+        let legacy = !self.supports_shell_v2();
+        self.bidirectional_session(
+            &ADBCommand::Local(ADBLocalCommand::Shell { legacy }),
+            reader,
+            writer,
+        )
     }
 
-    fn pull(&mut self, source: &dyn AsRef<str>, mut output: &mut dyn Write) -> Result<()> {
-        self.pull(source, &mut output)
+    fn pull(&self, source: &str, mut output: &mut dyn Write) -> Result<()> {
+        Self::pull(self, source, &mut output)
     }
 
-    fn reboot(&mut self, reboot_type: crate::RebootType) -> Result<()> {
-        self.reboot(reboot_type)
+    fn reboot(&self, reboot_type: crate::RebootType) -> Result<()> {
+        Self::reboot(self, reboot_type)
     }
 
-    fn root(&mut self) -> Result<()> {
-        self.root()
+    fn root(&self) -> Result<()> {
+        Self::root(self)
     }
 
-    fn push(&mut self, stream: &mut dyn Read, path: &dyn AsRef<str>) -> Result<()> {
-        self.push(stream, path)
+    fn push(&self, stream: &mut dyn Read, path: &str) -> Result<()> {
+        Self::push(self, stream, path)
     }
 
-    fn install(&mut self, apk_path: &dyn AsRef<Path>, user: Option<&str>) -> Result<()> {
-        self.install(apk_path, user)
+    fn install(&self, apk_path: &dyn AsRef<Path>, user: Option<&str>) -> Result<()> {
+        Self::install(self, apk_path, user)
     }
 
-    fn uninstall(&mut self, package: &dyn AsRef<str>, user: Option<&str>) -> Result<()> {
-        self.uninstall(package.as_ref(), user)
+    fn uninstall(&self, package: &str, user: Option<&str>) -> Result<()> {
+        Self::uninstall(self, package, user)
     }
 
     #[cfg(feature = "framebuffer")]
-    fn framebuffer_inner(&mut self) -> Result<image::ImageBuffer<image::Rgba<u8>, Vec<u8>>> {
-        self.framebuffer_inner()
+    fn framebuffer_inner(&self) -> Result<image::ImageBuffer<image::Rgba<u8>, Vec<u8>>> {
+        Self::framebuffer_inner(self)
     }
 
-    fn list(&mut self, path: &dyn AsRef<str>) -> Result<Vec<ADBListItemType>> {
-        self.list(path)
+    fn list(&self, path: &str) -> Result<Vec<ADBListItemType>> {
+        Self::list(self, path)
     }
 
-    fn remount(&mut self) -> Result<Vec<RemountInfo>> {
-        self.remount()
+    fn remount(&self) -> Result<Vec<RemountInfo>> {
+        Self::remount(self)
     }
 
-    fn enable_verity(&mut self) -> Result<()> {
-        self.enable_verity()
+    fn enable_verity(&self) -> Result<()> {
+        Self::enable_verity(self)
     }
 
-    fn disable_verity(&mut self) -> Result<()> {
-        self.disable_verity()
+    fn disable_verity(&self) -> Result<()> {
+        Self::disable_verity(self)
+    }
+
+    fn forward(&self, remote: &str, local: &str) -> Result<String> {
+        Self::forward(self, remote.to_string(), local.to_string())
+    }
+
+    fn forward_remove(&self, local: &str) -> Result<()> {
+        Self::forward_remove(self, local.to_string())
+    }
+
+    fn forward_remove_all(&self) -> Result<()> {
+        Self::forward_remove_all(self)
+    }
+
+    fn reverse(&self, remote: &str, local: &str) -> Result<()> {
+        Self::reverse(self, remote.to_string(), local.to_string())
+    }
+
+    fn reverse_remove(&self, remote: &str) -> Result<()> {
+        Self::reverse_remove(self, remote.to_string())
+    }
+
+    fn reverse_remove_all(&self) -> Result<()> {
+        Self::reverse_remove_all(self)
     }
 }
 
 impl ADBServerDevice {
+    /// Whether device understands shell v2 service strings (`shell,<args>:<command>`).
+    ///
+    /// Older devices (without `shell_v2` feature) only understand `shell:<command>`.
+    fn supports_shell_v2(&self) -> bool {
+        self.host_features()
+            .is_ok_and(|features| HostFeatures::supports_shell_v2(&features))
+    }
+
     /// Shell v1: simple shell without protocol (for older ADB versions)
     fn shell_command_v1(
-        &self,
-        command: &dyn AsRef<str>,
+        transport: &TCPServerTransport,
+        command: &str,
         mut stdout: Option<&mut dyn Write>,
     ) -> Result<Option<u8>> {
-        self.transport
-            .send_adb_request(&ADBCommand::Local(ADBLocalCommand::ShellCommand(
-                command.as_ref().to_string(),
-                vec![],
-            )))?;
+        transport.send_adb_request(&ADBCommand::Local(ADBLocalCommand::ShellCommand(
+            command.to_string(),
+            vec![],
+        )))?;
 
-        let mut input = self.transport.get_raw_connection()?;
+        let mut input = transport.get_raw_connection()?;
         let mut buffer = vec![0; BUFFER_SIZE].into_boxed_slice();
 
         loop {
@@ -162,8 +197,8 @@ impl ADBServerDevice {
 
     /// Shell v2: with protocol packets (for newer ADB versions)
     fn shell_command_v2(
-        &self,
-        command: &dyn AsRef<str>,
+        transport: &TCPServerTransport,
+        command: &str,
         mut stdout: Option<&mut dyn Write>,
         mut stderr: Option<&mut dyn Write>,
     ) -> Result<Option<u8>> {
@@ -174,17 +209,16 @@ impl ADBServerDevice {
         }
 
         // Send the request
-        self.transport
-            .send_adb_request(&ADBCommand::Local(ADBLocalCommand::ShellCommand(
-                command.as_ref().to_string(),
-                args,
-            )))?;
+        transport.send_adb_request(&ADBCommand::Local(ADBLocalCommand::ShellCommand(
+            command.to_string(),
+            args,
+        )))?;
 
         // Now decode the shell v2 protocol packets, reference:
         // https://android.googlesource.com/platform/packages/modules/adb/+/refs/heads/main/shell_protocol.h
 
         let mut exit = None;
-        let mut input = std::io::BufReader::new(self.transport.get_raw_connection()?);
+        let mut input = std::io::BufReader::new(transport.get_raw_connection()?);
 
         let mut buffer = vec![0; BUFFER_SIZE].into_boxed_slice();
         loop {
@@ -265,50 +299,66 @@ impl ADBServerDevice {
         }
     }
 
+    /// Starts a bidirectional (interactive) session. This can be a shell or an exec session.
+    ///
+    /// Data read from `reader` is forwarded to the server from a background thread, while server output
+    /// is written to `writer` from the current thread. The session ends once the server closes the stream:
+    /// either because the remote command exited, or because we half-closed it after `reader` reached EOF.
     fn bidirectional_session(
-        &mut self,
+        &self,
         server_cmd: &ADBCommand,
-        mut reader: &mut dyn Read,
+        mut reader: Box<dyn Read + Send>,
         mut writer: Box<dyn Write + Send>,
     ) -> Result<()> {
         // For bidirectional session, we still need shell features
         // But we can try without checking features first
-        self.set_serial_transport()?;
-        self.transport.send_adb_request(server_cmd)?;
+        let transport = self.connect_to_device()?;
+        transport.send_adb_request(server_cmd)?;
 
-        let mut read_stream = self.transport.get_raw_connection()?.try_clone()?;
-
+        let mut read_stream = transport.get_raw_connection()?.try_clone()?;
         let mut write_stream = read_stream.try_clone()?;
 
-        // Reading thread, reads response from adb-server
-        std::thread::spawn(move || -> Result<()> {
-            let mut buffer = vec![0; BUFFER_SIZE].into_boxed_slice();
+        // Forward `reader` (that could be stdin e.g) to server socket.
+        // This thread may stay blocked on `reader` forever, so it is never joined.
+        let (local_result_tx, local_result_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = match std::io::copy(&mut reader, &mut write_stream) {
+                Ok(_) => Ok(()),
+                // Stream has been closed by remote, nothing more to do
+                Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
+                Err(e) => Err(RustADBError::IOError(e)),
+            };
 
-            loop {
-                match read_stream.read(&mut buffer) {
-                    Ok(0) => {
-                        read_stream.shutdown(std::net::Shutdown::Both)?;
-                        return Ok(());
-                    }
-                    Ok(size) => {
-                        writer.write_all(&buffer[..size])?;
-                        writer.flush()?;
-                    }
-                    Err(e) => {
-                        return Err(RustADBError::IOError(e));
-                    }
-                }
+            // Input is exhausted: half-close the socket so that the server ends the session.
+            let _ = write_stream.shutdown(std::net::Shutdown::Write);
+            if let Err(err) = result {
+                let _ = local_result_tx.send(err);
             }
         });
 
-        // Read from given reader (that could be stdin e.g), and write content to server socket
-        if let Err(e) = std::io::copy(&mut reader, &mut write_stream) {
-            match e.kind() {
-                ErrorKind::BrokenPipe => return Ok(()),
-                _ => return Err(RustADBError::IOError(e)),
+        let mut buffer = vec![0; BUFFER_SIZE].into_boxed_slice();
+        let remote_result = loop {
+            match read_stream.read(&mut buffer) {
+                Ok(0) => break Ok(()),
+                Ok(size) => {
+                    if let Err(e) = writer
+                        .write_all(&buffer[..size])
+                        .and_then(|()| writer.flush())
+                    {
+                        break Err(RustADBError::IOError(e));
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => break Err(RustADBError::IOError(e)),
             }
-        }
+        };
 
-        Ok(())
+        // Make any later write from the input thread fail instead of reaching a closed session
+        let _ = read_stream.shutdown(std::net::Shutdown::Both);
+
+        remote_result?;
+
+        // Input thread may still be blocked on `reader`, only report an already known error
+        local_result_rx.try_recv().map_or(Ok(()), Err)
     }
 }

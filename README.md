@@ -163,7 +163,7 @@ front end.
 | `src/App.tsx`, `src/App.css` | The whole user interface |
 | `src-tauri/src/lib.rs` | The sync: scanning the folder, connecting over USB, comparing against the phone, copying and deleting files |
 | `src-tauri/src/adb_key.rs` | Finding or creating the USB debugging key |
-| `src-tauri/vendor/adb_client` | A patched copy of the [`adb_client`](https://github.com/cocool97/adb_client) crate with faster USB writes and better recovery from interrupted transfers (see its `PATCH.md`) |
+| `src-tauri/vendor/adb_client` | A patched copy of the [`adb_client`](https://github.com/cocool97/adb_client) crate with finite handshake timeouts, file mtime forwarding, and upload status checking (see its `PATCH.md`) |
 
 A sync scans the Mac folder, connects to the phone, creates any missing
 folders, lists the files and folders already on the phone with `find`, pushes
