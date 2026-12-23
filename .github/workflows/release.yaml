@@ -5,20 +5,29 @@ on:
     branches: [main]
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
   workflow_dispatch:
+    inputs:
+      promote_tag:
+        description: "Optional existing version tag to publish from a successful main build at the same commit. Leave blank for a test build."
+        type: string
+        required: false
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
-  group: mac-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+  group: mac-${{ inputs.promote_tag || github.ref_name }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' && !inputs.promote_tag }}
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ inputs.promote_tag && 'macos-15-intel' || 'macos-15' }}
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
     timeout-minutes: 45
     env:
-      RELEASE: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+      RELEASE: ${{ (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.promote_tag != '') }}
+      PROMOTE_TAG: ${{ inputs.promote_tag }}
       OPENSSL_FORMULA: openssl@3
       HOMEBREW_NO_AUTO_UPDATE: '1'
     steps:
@@ -27,19 +36,45 @@ jobs:
           persist-credentials: false
 
       - name: Select bundle version
+        id: version
         run: |
           set -euo pipefail
-          test "$(uname -m)" = arm64
           version="0.0.$GITHUB_RUN_NUMBER"
           if [[ "$RELEASE" == true ]]; then
-            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-            version="${GITHUB_REF_NAME#v}"
+            tag="${PROMOTE_TAG:-$GITHUB_REF_NAME}"
+            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            version="${tag#v}"
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
 
-      - name: Install Blood 0.0.19 and native dependencies
+      # The app is still arm64. Only the signing and packaging tools run on Intel.
+      - name: Recover the tested app from the exact tagged commit
+        if: inputs.promote_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$PROMOTE_TAG" --jq .sha)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/release.yaml/runs"
+          run=$(gh api "$runs?branch=main&event=push&status=success&head_sha=$sha" \
+            --jq '.workflow_runs[0].id // empty')
+          [[ "$run" =~ ^[0-9]+$ ]] || { echo "No successful main build for $sha"; exit 1; }
+          echo "Using build $run at $sha"
+          gh run download "$run" -n android-sync-arm64 -D "$RUNNER_TEMP/previous"
+          mkdir -p build "$RUNNER_TEMP/image"
+          hdiutil attach -readonly -nobrowse -mountpoint "$RUNNER_TEMP/image" "$RUNNER_TEMP/previous/"*.dmg
+          trap 'hdiutil detach "$RUNNER_TEMP/image"' EXIT
+          codesign --verify --deep --strict "$RUNNER_TEMP/image/Android Sync.app"
+          ditto "$RUNNER_TEMP/image/Android Sync.app" "build/Android Sync.app"
+
+      - name: Install Blood 0.0.19 and native dependencies
+        if: "!inputs.promote_tag"
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
           archive=blood-0.0.19-macos-arm64.tar.gz
           curl --fail --location --retry 3 -o "$RUNNER_TEMP/$archive" \
             "https://github.com/anomalyco/blood/releases/download/v0.0.19/$archive"
@@ -50,6 +85,7 @@ jobs:
           brew install libusb "$OPENSSL_FORMULA"
 
       - name: Test and build the Blood app
+        if: "!inputs.promote_tag"
         run: |
           set -euo pipefail
           blood --version
@@ -120,7 +156,7 @@ jobs:
 
   publish:
     needs: build
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: needs.build.outputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -132,11 +168,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.build.outputs.tag }}
         run: |
           set -euo pipefail
-          dmg="Android-Sync-${GITHUB_REF_NAME#v}-arm64.dmg"
+          dmg="Android-Sync-${TAG#v}-arm64.dmg"
           sha256sum "$dmg" > "$dmg.sha256"
-          gh release create "$GITHUB_REF_NAME" --verify-tag --latest \
-            --title "Android Sync $GITHUB_REF_NAME" \
+          gh release create "$TAG" --verify-tag --latest \
+            --title "Android Sync $TAG" \
             --notes "Requires Apple silicon and macOS 15 or later. Open the DMG and drag Android Sync to Applications. Check both folders before syncing. This build does not import Tauri settings or include automatic updates." \
             "$dmg" "$dmg.sha256"

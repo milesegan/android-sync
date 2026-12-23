@@ -76,7 +76,8 @@ Cancel stops the worker process. Files already transferred stay on the phone.
 ## Publishing a release
 
 The [release workflow](.github/workflows/release.yaml) tests, builds and
-packages a standalone Apple silicon DMG on pushes to main and manual runs.
+packages a standalone Apple silicon DMG on pushes to main and manual runs
+with a blank `promote_tag`.
 These test builds are ad hoc signed and kept as Actions artifacts for seven
 days. They do not publish a GitHub release.
 
@@ -85,6 +86,11 @@ publish. The tag supplies the app version. GitHub Actions signs the nested
 binaries, app and disk image with Developer ID, submits the DMG to Apple,
 staples and validates the notarization ticket, then publishes the DMG and
 its SHA-256 checksum to GitHub Releases.
+
+If Apple silicon runners are unavailable, run the workflow on main with
+`promote_tag` set to the existing version tag. An Intel Mac runner signs and
+publishes the Apple silicon app from a successful main push at the exact
+tagged commit. This requires the original build artifact to still be available.
 
 The workflow uses the repository secrets `APPLE_CERTIFICATE` (base64-encoded
 Developer ID Application .p12), `APPLE_CERTIFICATE_PASSWORD`,

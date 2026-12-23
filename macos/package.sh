@@ -9,36 +9,12 @@ stage=$(mktemp -d "$PWD/build/stage.XXXXXXXX")
 app="$stage/Android Sync.app"
 lib="$app/Contents/Frameworks"
 bin="$app/Contents/MacOS"
-resources="$app/Contents/Resources"
-usb=$(brew --prefix libusb)
-ssl=$(brew --prefix "${OPENSSL_FORMULA:-openssl}")
-
 ditto "build/Android Sync.app" "$app"
-mkdir -p "$lib"
+if [[ -z "${PROMOTE_TAG:-}" ]]; then
+    ./macos/embed-runtime.sh "$app"
+fi
 plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$version" "$app/Contents/Info.plist"
-cp -L "$usb/lib/libusb-1.0.dylib" "$ssl/lib/libssl.dylib" "$ssl/lib/libcrypto.dylib" "$lib/"
-cp "$ssl/bin/openssl" "$bin/"
-cp "$usb/COPYING" "$resources/libusb-LICENSE.txt"
-cp "$ssl/LICENSE.txt" "$resources/OpenSSL-LICENSE.txt"
-cp .blood/pkgs/*/blood/../LICENSE "$resources/adb-client-LICENSE.txt"
-chmod u+w "$lib/"*.dylib "$bin/openssl"
-
-# Homebrew bottles link to absolute Cellar paths. Use paths relative to
-# each loader, including the separate openssl process used for ADB auth.
-for file in "$lib/"*.dylib; do
-    install_name_tool -id "@loader_path/$(basename "$file")" "$file"
-done
-for file in "$lib/libssl.dylib" "$bin/openssl"; do
-    otool -L "$file" | awk 'NR > 1 { print $1 }' | while read -r dep; do
-        case "$dep" in
-            /*/libcrypto.*dylib) name=libcrypto.dylib ;;
-            /*/libssl.*dylib) name=libssl.dylib ;;
-            *) continue ;;
-        esac
-        install_name_tool -change "$dep" "@loader_path/../Frameworks/$name" "$file"
-    done
-done
 
 sign=(-f -s -)
 if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
@@ -57,7 +33,7 @@ for file in "$lib/"*.dylib "$bin/openssl" "$bin/android-sync"; do
 done
 codesign "${sign[@]}" "$app"
 codesign --verify --deep --strict "$app"
-OPENSSL_CONF=/dev/null "$bin/openssl" version
+if [[ $(uname -m) == arm64 ]]; then OPENSSL_CONF=/dev/null "$bin/openssl" version; fi
 
 ln -s /Applications "$stage/Applications"
 dmg="build/Android-Sync-$version-arm64.dmg"
