@@ -36,10 +36,7 @@ doesn't call that entry point.
 1. Enable USB debugging on your phone, connect it by USB, and unlock it.
 2. Choose a Mac folder and enter a dedicated destination such as
    `/sdcard/AndroidSync`. The app remembers both folders and the deletion
-   setting. If Blood has no settings file yet, it imports a single complete
-   folder pair and deletion preference from the original Mac app’s WebKit
-   storage, when available. This only saves preferences. It never starts a
-   sync. Preview mode resets on launch.
+   setting. Preview mode resets on launch.
 3. Turn on **Preview only** and click **Preview sync**. Allow debugging on
    the phone if prompted. If an ADB server owns the interface, the retry
    button stops that server. This disconnects its other clients.
