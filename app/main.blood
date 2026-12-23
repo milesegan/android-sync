@@ -28,7 +28,10 @@ pub fn main() -> u8 {
         let args = std.os.args()
         if !args.is_empty() {
             let modes: Vec<str> = ["--preview", "--sync", "--retry-preview", "--retry-sync"]
-            if args.len() == 2 && modes.contains(args[0]) { return worker(args) }
+            if args.len() == 2 && modes.contains(args[0]) {
+                Mac.runtime()
+                return worker(args)
+            }
             return 2
         }
         defer Mac.cancel()

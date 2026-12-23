@@ -5,6 +5,21 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+// Release bundles carry their own libusb and OpenSSL. Configure only the
+// worker so Finder launches and command-line previews use the same runtime.
+void android_runtime(void) {
+    @autoreleasepool {
+        NSBundle *bundle = NSBundle.mainBundle;
+        NSString *lib = bundle.privateFrameworksPath;
+        NSString *bin = bundle.executablePath.stringByDeletingLastPathComponent;
+        if (!lib || ![NSFileManager.defaultManager fileExistsAtPath:[bin stringByAppendingPathComponent:@"openssl"]]) return;
+        setenv("ADBC_LIBUSB_PATH", [lib stringByAppendingPathComponent:@"libusb-1.0.dylib"].fileSystemRepresentation, 1);
+        setenv("ADBC_LIBSSL_PATH", [lib stringByAppendingPathComponent:@"libssl.dylib"].fileSystemRepresentation, 1);
+        setenv("OPENSSL_CONF", "/dev/null", 1);
+        setenv("PATH", [bin stringByAppendingString:@":/usr/bin:/bin"].fileSystemRepresentation, 1);
+    }
+}
+
 static NSTask *worker;
 static NSFileHandle *progress;
 

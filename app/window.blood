@@ -1,6 +1,7 @@
 namespace androidsync
 
 priv extern service Mac {
+    fn runtime() = "android_runtime"
     fn choose(mut out: [u8]) -> i32 = "android_choose"
     fn start(settings: [u8], preview: i32, retry: i32) -> i32 = "android_start"
     fn poll(mut out: [u8]) -> i32 = "android_poll"

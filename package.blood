@@ -2,7 +2,7 @@ Package {
     name: "androidsync"
     entry: "androidsync.main"
     ffi: Ffi {
-        symbols: ["android_choose", "android_start", "android_poll", "android_cancel"]
+        symbols: ["android_runtime", "android_choose", "android_start", "android_poll", "android_cancel"]
         macos: Link { c_sources: ["macos/bridge.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit"] }
     }
     src: "app"

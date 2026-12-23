@@ -1,171 +1,142 @@
-name: "release"
+name: release
 
-# Push a version tag such as v1.2.3 to build, sign and notarize the Mac app
-# and publish it as a GitHub release for that tag. The tag must match the
-# version in src-tauri/tauri.conf.json, src-tauri/Cargo.toml and package.json.
 on:
   push:
-    tags:
-      - "v[0-9]+.[0-9]+.[0-9]+"
+    branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
-  group: release
-  cancel-in-progress: false
+  group: mac-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 jobs:
-  build-mac:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      RELEASE: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
+      OPENSSL_FORMULA: openssl@3
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Select bundle version
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          version="0.0.$GITHUB_RUN_NUMBER"
+          if [[ "$RELEASE" == true ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            version="${GITHUB_REF_NAME#v}"
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Install Blood 0.0.19 and native dependencies
+        run: |
+          set -euo pipefail
+          archive=blood-0.0.19-macos-arm64.tar.gz
+          curl --fail --location --retry 3 -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/anomalyco/blood/releases/download/v0.0.19/$archive"
+          echo "7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128  $RUNNER_TEMP/$archive" | shasum -a 256 -c -
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/blood"
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          brew install libusb "$OPENSSL_FORMULA"
+
+      - name: Test and build the Blood app
+        run: |
+          set -euo pipefail
+          blood --version
+          blood pkg fetch
+          git diff --exit-code -- package.lock
+          blood test --release
+          blood check app
+          blood lint app
+          ./bundle.sh
+
+      - name: Import Developer ID into a temporary keychain
+        if: env.RELEASE == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password=$(openssl rand -hex 32)
+          cert="$RUNNER_TEMP/signing.p12"
+          trap 'rm -f "$cert"' EXIT
+          printf '%s' "${APPLE_CERTIFICATE:?}" | base64 -D > "$cert"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$cert" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+
+      - name: Package and verify the standalone DMG
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ env.RELEASE == 'true' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+        run: |
+          set -euo pipefail
+          if [[ "$RELEASE" == true ]]; then
+            : "${APPLE_SIGNING_IDENTITY:?Missing Developer ID identity}"
+          fi
+          ./macos/package.sh "$VERSION"
+
+      - name: Notarize and staple the signed DMG
+        if: env.RELEASE == 'true'
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          dmg="build/Android-Sync-$VERSION-arm64.dmg"
+          xcrun notarytool submit "$dmg" --wait --timeout 25m \
+            --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_PASSWORD"
+          xcrun stapler staple "$dmg"
+          xcrun stapler validate "$dmg"
+          codesign --verify --strict "$dmg"
+
+      - name: Remove temporary signing keychain
+        if: always() && env.RELEASE == 'true'
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          if [[ -f "$keychain" ]]; then security delete-keychain "$keychain"; fi
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-sync-arm64
+          path: build/Android-Sync-*-arm64.dmg
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
     permissions:
       contents: write
-    # Universal rather than aarch64 so the one DMG also runs on Intel Macs.
-    runs-on: macos-latest
     steps:
-      # Without these the build still succeeds, but the app comes out unsigned
-      # and un-notarized and Gatekeeper refuses to open it, so stop instead.
-      - name: check signing secrets
+      - uses: actions/download-artifact@v8
+        with:
+          name: android-sync-arm64
+      - name: Publish GitHub release with the verified DMG
         env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-        run: |
-          missing=0
-          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID TAURI_SIGNING_PRIVATE_KEY; do
-            if [ -z "${!name}" ]; then
-              echo "::error::Missing repository secret ${name}"
-              missing=1
-            fi
-          done
-          exit "$missing"
-
-      - uses: actions/checkout@v6
-
-      - name: check tag matches app version
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME#v}"
-          conf="$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')"
-          cargo="$(sed -n 's/^version = "\(.*\)"$/\1/p' src-tauri/Cargo.toml | head -n1)"
-          npm="$(python3 -c 'import json; print(json.load(open("package.json"))["version"])')"
-          echo "tag ${tag}, tauri.conf.json ${conf}, Cargo.toml ${cargo}, package.json ${npm}"
-          if [ "$tag" != "$conf" ] || [ "$tag" != "$cargo" ] || [ "$tag" != "$npm" ]; then
-            echo "::error::Tag ${GITHUB_REF_NAME} doesn't match the app version in every file"
-            exit 1
-          fi
-
-      - name: setup node
-        uses: actions/setup-node@v6
-        with:
-          node-version: lts/*
-
-      - name: setup pnpm
-        uses: pnpm/action-setup@v4
-        with:
-          version: 10.32.1
-
-      - name: install Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-
-      - name: install frontend dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: run Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
-
-      # Creates the release as a draft and uploads to it, so a failed build or
-      # notarization never leaves a published release without downloads. The
-      # next step publishes it once everything is attached.
-      - uses: tauri-apps/tauri-action@v0
-        id: tauri
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "Android Sync v__VERSION__"
-          releaseBody: "Download the .dmg below, open it, and drag Android Sync to Applications. Works on Apple silicon and Intel Macs."
-          releaseDraft: true
-          prerelease: false
-          uploadUpdaterJson: true
-          tauriScript: pnpm tauri
-          args: --target universal-apple-darwin
-
-      - name: verify updater manifest
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_ID: ${{ steps.tauri.outputs.releaseId }}
-        run: |
-          set -euo pipefail
-          if [ -z "${RELEASE_ID}" ]; then
-            echo "tauri-action did not report a release id"
-            exit 1
-          fi
-          asset_id="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets" --jq '[.[] | select(.name == "latest.json")][0].id // empty')"
-          if [ -z "${asset_id}" ]; then
-            echo "::error::latest.json was not uploaded to the draft release"
-            exit 1
-          fi
-          gh api -H "Accept: application/octet-stream" "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" > latest.json
-          status=0
-          python3 - <<'PY' || status=$?
-          import json, sys
-
-          with open("latest.json", "r", encoding="utf-8") as f:
-              manifest = json.load(f)
-
-          platforms = manifest.get("platforms", {})
-          mac_entry = (
-              platforms.get("darwin-aarch64")
-              or platforms.get("darwin-x86_64")
-              or platforms.get("darwin-universal")
-          )
-          if not mac_entry or not mac_entry.get("url") or not mac_entry.get("signature"):
-              print("latest.json is missing a signed macOS platform entry:", manifest, file=sys.stderr)
-              sys.exit(1)
-
-          changed = False
-          for key in ("darwin-aarch64", "darwin-x86_64"):
-              if key not in platforms:
-                  platforms[key] = dict(mac_entry)
-                  changed = True
-
-          if changed:
-              with open("latest.json", "w", encoding="utf-8") as f:
-                  json.dump(manifest, f, indent=2)
-              print("patched latest.json to include both darwin-aarch64 and darwin-x86_64")
-              sys.exit(10)
-          print("latest.json includes both darwin-aarch64 and darwin-x86_64")
-          PY
-          if [ "$status" -eq 10 ]; then
-            gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}"
-            upload_url="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --jq '.upload_url' | sed 's/{?name,label}//')"
-            curl -fsSL -X POST \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
-              -H "Content-Type: application/json" \
-              --data-binary @latest.json \
-              "${upload_url}?name=latest.json" > /dev/null
-          elif [ "$status" -ne 0 ]; then
-            exit "$status"
-          fi
-
-      - name: publish release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_ID: ${{ steps.tauri.outputs.releaseId }}
-        run: |
-          set -euo pipefail
-          if [ -z "${RELEASE_ID}" ]; then
-            echo "tauri-action did not report a release id"
-            exit 1
-          fi
-          gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" -F draft=false -f make_latest=true
+          dmg="Android-Sync-${GITHUB_REF_NAME#v}-arm64.dmg"
+          sha256sum "$dmg" > "$dmg.sha256"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --latest \
+            --title "Android Sync $GITHUB_REF_NAME" \
+            --notes "Requires Apple silicon and macOS 15 or later. Open the DMG and drag Android Sync to Applications. Check both folders before syncing. This build does not import Tauri settings or include automatic updates." \
+            "$dmg" "$dmg.sha256"
