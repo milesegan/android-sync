@@ -3,6 +3,10 @@
 Android Sync mirrors one Mac folder to an Android phone over USB. The
 Blood app requires Apple silicon and macOS 15 or later.
 
+<p align="center">
+  <img src="docs/screenshot.png" width="490" alt="Android Sync showing sample Audiobooks folders on a Mac and phone, with controls for deleting extra files and previewing changes">
+</p>
+
 Download the DMG from [GitHub Releases](https://github.com/milesegan/android-sync/releases)
 and drag Android Sync to Applications. Blood release builds bundle libusb
 and OpenSSL. The original Tauri app is documented in the
