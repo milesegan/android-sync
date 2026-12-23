@@ -1,0 +1,14 @@
+Package {
+    name: "androidsync"
+    entry: "androidsync.main"
+    ffi: Ffi {
+        symbols: ["android_choose", "android_start", "android_poll", "android_cancel"]
+        macos: Link { c_sources: ["macos/bridge.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit"] }
+    }
+    src: "app"
+    deps: [
+        Dep { name: "adb.client", source: .Git { url: "https://github.com/milesegan/blood-adb-client", rev: "b4239aa185a400fde70756860a89115a88d3a86f" }, allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}

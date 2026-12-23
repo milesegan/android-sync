@@ -1,4 +1,73 @@
-# Android Sync
+# Android Sync in Blood
+
+This branch builds a native Mac app in Blood. It mirrors one Mac folder to
+one Android phone over USB. The Blood project lives at the repository root.
+The original Tauri sources and release workflow remain for reference.
+
+## Build and run the Blood app
+
+Use an Apple silicon Mac with macOS 15 or later, the Xcode command line
+tools, [Blood 0.0.19](https://github.com/anomalyco/blood), libusb, and
+OpenSSL. Install the Homebrew dependencies **before** compiling so the ADB
+library detects the libusb headers.
+
+```sh
+brew install libusb openssl
+blood pkg fetch
+blood test
+blood check app
+blood lint app
+./bundle.sh
+open "build/Android Sync.app"
+```
+
+For a faster development build, use `./bundle.sh --dev`. The bundle is
+ad hoc signed for local use and loads the Homebrew libraries at runtime.
+This build uses a dark window and has no automatic updater. The signed
+downloads and release instructions further down apply to the Tauri app.
+
+Use the scoped check and lint commands above with Blood 0.0.19. Unscoped
+checks also validate the upstream ADB command-line entry point, which
+provides `std.sys.Host` outside this package's program root. The app
+doesn't call that entry point.
+
+## Sync a folder
+
+1. Enable USB debugging on your phone, connect it by USB, and unlock it.
+2. Choose a Mac folder and enter a dedicated destination such as
+   `/sdcard/AndroidSync`. The app remembers both folders and the deletion
+   setting. Preview mode resets on launch.
+3. Turn on **Preview only** and click **Preview sync**. Allow debugging on
+   the phone if prompted. If an ADB server owns the interface, the retry
+   button stops that server. This disconnects its other clients.
+4. Check the counts before turning off preview and starting a sync.
+   **Delete extra files** defaults to on. It removes extra visible files in
+   the destination after successful copying and media publication. Turn it
+   off to keep unrelated files. Hidden entries and skipped local symlinks
+   are protected. The app refuses to prune storage roots.
+
+The phone must support Android's `find -printf`. Invalid listings, ambiguous
+case-insensitive filenames and file/directory conflicts stop the sync.
+Cancel stops the worker process. Files already transferred stay on the phone.
+
+## Implementation
+
+- [Window](app/window.blood) uses Blood's `ui.app` and `ui.kit` for the
+  fields, switches, progress, and sync controls.
+- [Planning](app/plan.blood) compares size and modification time with a
+  one-second tolerance. Preview and sync share the same plan.
+- [Transfers](app/transfer.blood) import
+  [blood-adb-client](https://github.com/milesegan/blood-adb-client) directly.
+  One USB multiplexer carries shell commands and streaming sync frames.
+  No ADB CLI is required. The client uses OpenSSL for authentication.
+- [The macOS bridge](macos/bridge.m) wraps the system folder picker and
+  launches the same Blood executable as a cancellable worker. Progress
+  travels over a pipe. The app reuses existing ADB keys and stores its
+  settings under `~/Library/Application Support/com.miles.android-sync`.
+
+---
+
+# Original Tauri app
 
 A small Mac app that copies a folder from your Mac to an Android phone over USB.
 

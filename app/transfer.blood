@@ -1,0 +1,195 @@
+namespace androidsync
+
+priv fn report(message: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${message.replace("\n", " ")}\n")?
+}
+
+// exec: avoids a terminal translating filenames or newlines. Require the
+// success trailer even if adbd closes the channel without returning an error.
+priv fn shell(mut link: adb.client.Multiplexer, command: str) -> str needs { std.sys.Net } fails { adb.client.Error, std.sys.IoError } {
+    let id = link.open("exec:( $command ) && printf 'SYNC_OK'")?
+    let data = std.bytes.Bytes.new()
+    while link.recv(id, mut data, 65536)? > 0 {}
+    link.close_channel(id)?
+    let result = data.to_str() catch { _ => fail .Protocol("Invalid UTF-8 from phone.") }
+    if !result.ends_with("SYNC_OK") { fail .Remote("Phone command failed. ${result.trim()}") }
+    result[0..result.len() - 7].clone()
+}
+
+priv fn listing(mut link: adb.client.Multiplexer, root: str) -> Tree needs { std.sys.Net } fails { adb.client.Error, std.sys.IoError } {
+    let q = adb.client.shell_quote(root)
+    let data = shell(mut link, "if [ -d $q ]; then find $q -mindepth 1 \\( -type f -printf 'f\\t%s\\t%T@\\t%P\\0' -o -type d -printf 'd\\t0\\t0\\t%P\\0' -o -printf 'x\\t0\\t0\\t%P\\0' \\); elif [ -e $q ]; then exit 1; fi")?
+    manifest(data)?
+}
+
+priv fn apply_paths(mut link: adb.client.Multiplexer, action: str, root: str, paths: Vec<str>) needs { std.sys.Net } fails { adb.client.Error, std.sys.IoError } {
+    let args = ""
+    for i in 0..paths.len() {
+        let index = if action == "rmdir" { paths.len() - i - 1 } else { i }
+        let q = adb.client.shell_quote("$root/${paths[index]}")
+        args.push(" $q")
+        if args.len() >= 12000 || i + 1 == paths.len() {
+            // Hidden files can legitimately keep a directory nonempty.
+            let suffix = if action == "rmdir" { " 2>/dev/null || true" } else { "" }
+            let _ = shell(mut link, "$action$args$suffix")?
+            args = ""
+        }
+    }
+}
+
+// SyncSession owns a separate connection. Frame SEND on our multiplexed
+// connection instead so every operation targets the same authorized phone.
+priv fn upload(mut link: adb.client.Multiplexer, id: u32, source: str, dest: str, item: Entry) needs { std.sys.Fs, std.sys.Net } fails { adb.client.Error, std.sys.IoError } {
+    let fd = std.sys.Fs.open(source, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if !(info.kind is .File) || info.len != item.size {
+        fail .Invalid("File changed during sync. $source")
+    }
+    link.send(id, adb.client.sync_frame("SEND", "$dest,33188")?)?
+    let block = std.bytes.Bytes.with_capacity(65536)
+    let count: u64 = 0
+    while std.sys.Fs.read_some(fd, mut block)? > 0 {
+        link.send(id, adb.client.sync_frame("DATA", block)?)?
+        count += block.len()
+        block.clear()
+    }
+    if count != item.size || std.sys.Fs.stat_fd(fd)?.modified != info.modified {
+        fail .Invalid("File changed during sync. $source")
+    }
+    block.push_str("DONE")
+    block.push_u32_le(std.num.min(item.time, 4294967295).to_u32())
+    link.send(id, block)?
+    block.clear()
+    while block.len() < 8 {
+        if link.recv(id, mut block, 8 - block.len())? == 0 { fail .Disconnected }
+    }
+    if block.view_of() != b"OKAY\x00\x00\x00\x00" { fail .Remote("Upload failed. $dest") }
+}
+
+priv const FILES: str = "content://media/external/file"
+priv const PENDING: str = "is_pending=1 AND date_expires IS NULL AND owner_package_name='com.android.shell' AND media_type IN (1,2,3,4)"
+
+priv fn media_ids(reply: str) -> Vec<u64> fails { adb.client.Error } {
+    let ids: Vec<u64> = []
+    if reply.trim() == "No result found." { return ids }
+    for line in reply.trim().lines() {
+        let fields = line.split(" _id=")
+        if fields.len() != 2 || !fields[0].starts_with("Row: ") { fail .Remote("Invalid MediaStore response. $line") }
+        ids.push(number(fields[1])?)
+    }
+    if ids.is_empty() { fail .Remote("Empty MediaStore response.") }
+    ids
+}
+
+priv fn publish_batch(mut link: adb.client.Multiplexer, batch: str, bulk: bool) -> bool needs { std.sys.Net } fails { adb.client.Error, std.sys.IoError } {
+    let filter = adb.client.shell_quote("_data COLLATE NOCASE IN ($batch) AND $PENDING")
+    if bulk {
+        let reply = shell(mut link, "content update --uri $FILES --bind is_pending:i:0 --extra 'android\\:query-arg-allow-movement:b:false' --where $filter")?.trim()
+        if reply.is_empty() { return true }
+        if !reply.contains("Unsupported argument: --extra") && !reply.contains("isn't part of well-defined collection not allowed") {
+            fail .Remote("Could not publish media. $reply")
+        }
+    }
+    // Older content tools can only update individual item URIs.
+    let rows = shell(mut link, "content query --uri $FILES --projection _id --where $filter")?
+    for id in media_ids(rows)? {
+        let result = shell(mut link, "content update --uri $FILES/$id --bind is_pending:i:0 --where ${adb.client.shell_quote(PENDING)}")?
+        if !result.trim().is_empty() { fail .Remote("Could not publish media. $result") }
+    }
+    false
+}
+
+priv fn publish(mut link: adb.client.Multiplexer, root: str, local: Tree) needs { std.sys.Net } fails { adb.client.Error, std.sys.IoError } {
+    let resolved = shell(mut link, "if [ \"$(getprop ro.build.version.sdk)\" -ge 30 ]; then realpath ${adb.client.shell_quote(root)}; fi")?.trim()
+    if !resolved.starts_with("/storage/") { return }
+    let bulk = true
+    let batch = ""
+    let count: u64 = 0
+    for key in local.items.keys_view() {
+        let .Some(item) = local.items.get_view(key) else { continue }
+        if !(item.kind is .File) { continue }
+        let path = "$resolved/${item.path}"
+        if count > 0 { batch.push(",") }
+        batch.push("'${path.replace("'", "''")}'")
+        count += 1
+        if count == 64 || batch.len() >= 12000 {
+            bulk = publish_batch(mut link, batch, bulk)?
+            batch = ""
+            count = 0
+        }
+    }
+    if count > 0 { let _ = publish_batch(mut link, batch, bulk)? }
+}
+
+priv fn data_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    "$home/Library/Application Support/com.miles.android-sync"
+}
+
+priv fn identity() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.os.Libc } fails { adb.client.Error, std.sys.IoError } {
+    let keys: Vec<str> = []
+    if std.sys.Env.var("ANDROID_USER_HOME") is .Some(dir) {
+        if !dir.is_empty() { keys.push("$dir/adbkey"); keys.push("$dir/android/adbkey") }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) { keys.push("$home/.android/adbkey") }
+    let path = "${data_dir()}/adbkey"
+    keys.push(path.clone())
+    for key in keys {
+        if std.sys.Fs.exists(key)? { return key.clone() }
+    }
+    std.sys.Fs.make_dir_all(data_dir())?
+    let temp = std.fs_ops.TempFile.create("android-sync-key")?
+    defer temp.remove()
+    let cmd = std.sys.command("openssl")
+    cmd.args = ["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", temp.path()]
+    let _ = std.sys.Process.run(cmd) catch { _ => fail .Remote("OpenSSL could not create the USB debugging key.") }
+    std.os.link(temp.path(), path) catch {
+        std.os.Errno { .. } => if !std.sys.Fs.exists(path)? { fail .Remote("Could not save the USB debugging key.") }
+    }
+    path
+}
+
+priv fn sync(prefs: Settings, preview: bool) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Stdio, adb.client.NativeTransport, std.os.Libc } fails { adb.client.Error, std.sys.IoError } {
+    let root = normalize(prefs.target)?
+    if prefs.prune && protected(root) { fail .Invalid("Deletion is disabled at storage roots. Choose a subfolder.") }
+    if !prefs.source.starts_with("/") { fail .Invalid("Choose a folder on this Mac.") }
+    report("Scanning the Mac folder…")?
+    let local = Tree {}
+    scan(prefs.source, "", mut local)?
+    report("Connecting… Unlock your phone and allow USB debugging.")?
+    let devices = adb.client.usb_devices()?
+    if devices.is_empty() { fail .Remote("No Android device detected. Check USB debugging and the cable.") }
+    if devices.len() != 1 { fail .Remote("Connect only one Android device.") }
+    let device = adb.client.DirectDevice.usb(.Some(devices[0].vendor), .Some(devices[0].product), .Some(identity()?))
+    let link = device.multiplex()?
+    defer link.close()
+    report("Reading the phone folder…")?
+    if prefs.prune {
+        let q = adb.client.shell_quote(root)
+        let resolved = shell(mut link, "if [ -d $q ]; then realpath $q; fi")?.trim()
+        if !resolved.is_empty() && protected(resolved) { fail .Invalid("Cannot delete at a storage root.") }
+    }
+    let phone = listing(mut link, root)?
+    let plan = compare(local, phone, prefs.prune)?
+    let counts = "${plan.copies.len()} to copy  ·  ${plan.bytes} bytes  ·  ${plan.remove.len()} to delete"
+    if preview { report("Preview   $counts")?; return }
+    let _ = shell(mut link, "mkdir -p ${adb.client.shell_quote(root)}")?
+    apply_paths(mut link, "mkdir -p", root, plan.dirs)?
+    if !plan.copies.is_empty() {
+        let id = link.open("sync:")?
+        for i in 0..plan.copies.len() {
+            let path = plan.copies[i]
+            let .Some(item) = local.items.get_view(std.text.lower(path)) else { fail .Invalid("Missing file metadata.") }
+            report("Copying ${i + 1} of ${plan.copies.len()}   $path")?
+            upload(mut link, id, "${prefs.source}/$path", "$root/$path", item)?
+        }
+        link.close_channel(id)?
+    }
+    report("Updating the phone’s media library…")?
+    publish(mut link, root, local)?
+    report("Removing extra files…")?
+    apply_paths(mut link, "rm -f", root, plan.remove)?
+    apply_paths(mut link, "rmdir", root, plan.empty)?
+    report("Synced   ${plan.copies.len()} copied  ·  ${plan.bytes} bytes  ·  ${plan.remove.len()} deleted")?
+}

@@ -1,0 +1,66 @@
+// The system folder picker and cancellable child-process handles live on
+// the main thread. The child is the same Blood binary running --sync/--preview.
+#import <AppKit/AppKit.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+static NSTask *worker;
+static NSFileHandle *progress;
+
+int32_t android_choose(char *out, size_t capacity) {
+    @autoreleasepool {
+        NSOpenPanel *panel = [NSOpenPanel openPanel];
+        panel.canChooseDirectories = YES;
+        panel.canChooseFiles = NO;
+        panel.allowsMultipleSelection = NO;
+        panel.prompt = @"Choose";
+        if ([panel runModal] != NSModalResponseOK) return 0;
+        const char *path = panel.URL.fileSystemRepresentation;
+        size_t n = strlen(path);
+        if (n > capacity) return -1;
+        memcpy(out, path, n);
+        return (int32_t)n;
+    }
+}
+
+int32_t android_start(const char *bytes, size_t length, int32_t preview, int32_t retry) {
+    @autoreleasepool {
+        if (worker) return -1;
+        NSTask *task = [NSTask new];
+        task.executableURL = NSBundle.mainBundle.executableURL;
+        NSString *settings = [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
+        NSString *mode = preview ? @"--preview" : @"--sync";
+        if (retry) mode = preview ? @"--retry-preview" : @"--retry-sync";
+        task.arguments = @[mode, settings];
+        NSPipe *pipe = [NSPipe pipe];
+        task.standardOutput = pipe;
+        int fd = pipe.fileHandleForReading.fileDescriptor;
+        if (fcntl(fd, F_SETFL, O_NONBLOCK) < 0 || ![task launchAndReturnError:NULL]) return -1;
+        worker = task;
+        progress = pipe.fileHandleForReading;
+        return 0;
+    }
+}
+
+// Positive values are bytes, zero means still running, negative means exited.
+int32_t android_poll(char *out, size_t capacity) {
+    if (!worker) return -2;
+    ssize_t n = read(progress.fileDescriptor, out, capacity);
+    if (n > 0) return (int32_t)n;
+    if (worker.running || (n < 0 && errno == EINTR)) return 0;
+    int32_t code = worker.terminationStatus == 0 ? -1 : -2;
+    [progress closeFile];
+    progress = nil;
+    worker = nil;
+    return code;
+}
+
+void android_cancel(void) {
+    if (worker.running) {
+        [worker terminate];
+        [worker waitUntilExit];
+    }
+    [progress closeFile];
+    progress = nil;
+    worker = nil;
+}

@@ -1,0 +1,40 @@
+namespace androidsync
+
+priv fn worker(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, adb.client.NativeTransport } {
+    let message = try {
+        let prefs = std.json.decode<Settings>(args[1])?
+        if args[0].starts_with("--retry-") {
+                report("Stopping the local ADB server…")?
+                adb.client.Server.local().kill()?
+                std.sys.Clock.sleep(std.time.Duration { ns: 350000000 })
+            }
+            sync(prefs, args[0].ends_with("preview"))?
+        return 0
+    } catch {
+        adb.client.Error.Protocol(reason) | adb.client.Error.Remote(reason) | adb.client.Error.Invalid(reason) | adb.client.Error.Unsupported(reason) => reason.clone()
+        adb.client.Error.Disconnected => "The Android device disconnected."
+        std.sys.IoError { kind, path } => "I/O error   $kind $path"
+        std.json.Bad { .. } => "Invalid sync settings."
+    }
+    let detail = if message == "libusb error -3" {
+        "USB interface busy or access denied. Quit other Android tools or stop the local ADB server."
+    } else { message.clone() }
+    report(detail) catch { std.sys.IoError { .. } => return 2 }
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, adb.client.NativeTransport, ui.WindowHost, Mac } {
+        let args = std.os.args()
+        if !args.is_empty() {
+            let modes: Vec<str> = ["--preview", "--sync", "--retry-preview", "--retry-sync"]
+            if args.len() == 2 && modes.contains(args[0]) { return worker(args) }
+            return 2
+        }
+        defer Mac.cancel()
+        let window = Window { prefs: load_settings() }
+        ui.app.run("Android Sync", 480.0, 540.0, move window, draw) { mut s, move action, mut cmds =>
+            update(mut s, move action, mut cmds)
+        }
+    }
+}

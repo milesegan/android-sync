@@ -1,0 +1,161 @@
+namespace androidsync
+
+@derive(std.Json)
+priv struct Settings {
+    source: str = ""
+    target: str = "/sdcard/AndroidSync"
+    prune: bool = true
+}
+
+priv fn normalize(path: str) -> str fails { adb.client.Error } {
+    if path.trim().is_empty() || path.contains("\x00") {
+        fail .Invalid("Enter a folder on the phone.")
+    }
+    let parts: Vec<str> = []
+    for part in path.trim().replace("\\", "/").split("/") {
+        if part == "" || part == "." { continue }
+        if part == ".." {
+            if !parts.is_empty() { let _ = parts.pop() ?? "" }
+        } else {
+            parts.push(part.clone())
+        }
+    }
+    let suffix = std.text.join(parts, "/")
+    "/$suffix"
+}
+
+priv fn protected(path: str) -> bool {
+    let p = std.text.lower(path)
+    let parts = p.split("/")
+    if parts.len() <= 2 { return true }
+    if parts[1] == "storage" && (parts.len() == 3 || (parts[2] == "emulated" && parts.len() == 4)) { return true }
+    let roots = ["/sdcard", "/storage/self/primary", "/mnt/sdcard", "/data/local", "/data/local/tmp"]
+    for root in roots {
+        if p == root { return true }
+    }
+    if p.ends_with("/android") {
+        let parent = p[0..p.len() - 8]
+        return protected(parent)
+    }
+    false
+}
+
+@derive(Copy)
+priv enum Kind { File, Dir, Skip }
+
+priv struct Entry {
+    path: str
+    kind: Kind
+    size: u64 = 0
+    time: u64 = 0
+}
+
+priv struct Tree {
+    items: Map<str, Entry> = Map.new()
+}
+
+priv fn add_entry(mut tree: Tree, move entry: Entry) fails { adb.client.Error } {
+    let key = std.text.lower(entry.path)
+    if tree.items.contains(key) { fail .Invalid("Ambiguous file names near ${entry.path}") }
+    tree.items.insert(move key, move entry)
+}
+
+priv fn scan(root: str, prefix: str, mut tree: Tree) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, adb.client.Error } {
+    let listing = std.os.list_dir_lossless("$root/$prefix") catch { _ => fail .Invalid("Cannot read $root/$prefix") }
+    if !listing.invalid.is_empty() { fail .Invalid("Invalid filename in $root/$prefix") }
+    for child in listing.entries {
+        let path = "$prefix${child.name}"
+        let info = std.sys.Fs.lstat("$root/$path")?
+        if child.name.starts_with(".") || !(info.kind is .Dir || info.kind is .File) {
+            add_entry(mut tree, Entry { path, kind: .Skip })?
+        } else if info.kind is .Dir {
+            add_entry(mut tree, Entry { path: path.clone(), kind: .Dir })?
+            scan(root, "$path/", mut tree)?
+        } else {
+            let seconds = std.num.max(0, info.modified.ns / 1000000000)
+            add_entry(mut tree, Entry { path, kind: .File, size: info.len, time: seconds.to_u64() })?
+        }
+    }
+}
+
+priv fn number(s: str) -> u64 fails { adb.client.Error } {
+    std.num.parse_u64(s) catch { _ => fail .Protocol("Invalid phone file metadata.") }
+}
+
+// Each record ends in NUL. Tabs or newlines in filenames are ordinary data.
+priv fn manifest(data: str) -> Tree fails { adb.client.Error } {
+    let tree = Tree {}
+    if !data.is_empty() && !data.ends_with("\x00") { fail .Protocol("Incomplete phone listing.") }
+    for row in data.split("\x00") {
+        if row.is_empty() { continue }
+        let fields = row.split("\t")
+        if fields.len() < 4 { fail .Protocol("Cannot read the phone folder.") }
+        let offset = fields[0].len() + fields[1].len() + fields[2].len() + 3
+        let path = row[offset..row.len()].clone()
+        for part in path.split("/") {
+            if part == "" || part == "." || part == ".." { fail .Protocol("Unsafe path in phone listing.") }
+        }
+        let kind: Kind = match fields[0] {
+            "f" => .File
+            "d" => .Dir
+            "x" => .Skip
+            _ => fail .Protocol("Unknown phone entry.")
+        }
+        add_entry(mut tree, Entry { path, kind, size: number(fields[1])?, time: number(fields[2].split(".")[0])? })?
+    }
+    tree
+}
+
+priv struct Plan {
+    dirs: Vec<str> = []
+    copies: Vec<str> = []
+    remove: Vec<str> = []
+    empty: Vec<str> = []
+    bytes: u64 = 0
+}
+
+priv fn keep(local: Tree, key: str) -> bool {
+    if local.items.contains(key) { return true }
+    let prefix = ""
+    for part in key.split("/") {
+        if part.starts_with(".") { return true }
+        prefix.push(part)
+        if local.items.get_view(prefix) is .Some(item) {
+            if item.kind is .Skip { return true }
+        }
+        prefix.push("/")
+    }
+    false
+}
+
+priv fn compare(local: Tree, phone: Tree, prune: bool) -> Plan fails { adb.client.Error } {
+    let plan = Plan {}
+    for key in local.items.keys_view() {
+        let .Some(item) = local.items.get_view(key) else { continue }
+        if item.kind is .Skip { continue }
+        if phone.items.get_view(key) is .Some(old) {
+            if old.kind is .Skip || (old.kind is .Dir) != (item.kind is .Dir) {
+                fail .Invalid("File type conflict at ${item.path}")
+            }
+            let gap = std.num.max(item.time, old.time) - std.num.min(item.time, old.time)
+            if item.kind is .Dir || (old.size == item.size && gap <= 1) { continue }
+        }
+        if item.kind is .Dir {
+            plan.dirs.push(item.path.clone())
+        } else {
+            plan.copies.push(item.path.clone())
+            plan.bytes += item.size
+        }
+    }
+    if prune {
+        for key in phone.items.keys_view() {
+            if keep(local, key) { continue }
+            let .Some(item) = phone.items.get_view(key) else { continue }
+            if item.kind is .Dir { plan.empty.push(item.path.clone()) }
+            if item.kind is .File { plan.remove.push(item.path.clone()) }
+        }
+        // Pop in reverse lexical order so descendants precede parents.
+        plan.empty.sort()
+    }
+    plan
+}
