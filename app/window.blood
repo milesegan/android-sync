@@ -9,6 +9,7 @@ priv extern service Mac {
 
 priv enum Action {
     Choose
+    Edit { field: ui.Id }
     Source { value: str }
     Target { value: str }
     Prune
@@ -16,6 +17,7 @@ priv enum Action {
     Start
     Cancel
     Poll
+    Save
     Retry
 }
 
@@ -25,61 +27,8 @@ priv struct Window {
     running: bool = false
     failed: bool = false
     status: str = ""
+    save_pending: bool = false
     pending: std.bytes.Bytes = std.bytes.Bytes.new()
-}
-
-priv fn draw(s: Window, mut v: ui.View<Action>) {
-    let caption = v.style(ui.Style { font: ui.Font.sized(13.0, 0), color: .Some(ui.Color.from_rgb(0xb5b9c3, 1.0)) })
-    let panel = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x282b32, 1.0)), radius: 12.0, border_w: 1.0 })
-    let primary = v.style(ui.Style {
-        bg: .Some(ui.Color.from_rgb(0x1264cc, 1.0))
-        hover_bg: .Some(ui.Color.from_rgb(0x2379df, 1.0))
-        pressed_bg: .Some(ui.Color.from_rgb(0x0b53b0, 1.0))
-        color: .Some(ui.Color.from_rgb(0xffffff, 1.0))
-        radius: 9.0
-        font: ui.Font.sized(16.0, 1)
-        text_align: .Some(.Center)
-    })
-    v.col("window", ui.Box { h: .Fill, gap: 16.0 }.with_pad_all(20.0)) { mut v =>
-        v.col("paths", ui.Box { style: panel, gap: 10.0 }.with_pad_all(16.0)) { mut v =>
-            v.text("from", "From this Mac", caption)
-            if s.running {
-                v.text("source", s.prefs.source, ui.StyleId.none())
-            } else {
-                v.row("local", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    v.field("source", "Mac folder", s.prefs.source, ui.FieldSpec {}) { move value => Action.Source(move value) }
-                    v.button("choose", if s.prefs.source.is_empty() { "Choose…" } else { "Change…" }, .Choose)
-                }
-            }
-            v.text("to", "To your phone", caption)
-            if s.running {
-                v.text("target", s.prefs.target, ui.StyleId.none())
-            } else {
-                v.field("phone", "Phone folder", s.prefs.target, ui.FieldSpec {}) { move value => Action.Target(move value) }
-            }
-        }
-        let help = v.style(ui.Style { pad: ui.Insets { left: 16.0, right: 8.0, top: 0.0, bottom: 0.0 }, font: ui.Font.sized(13.0, 0), color: .Some(ui.Color.from_rgb(0xb5b9c3, 1.0)) })
-        v.col("options", ui.Box { gap: 4.0 }) { mut v =>
-            ui.kit.switch(mut v, "delete", "Delete extra files", s.prefs.prune, Action.Prune, .Dark)
-            v.text("deleteHelp", "Remove files on your phone that aren’t on this Mac.", help)
-            ui.kit.switch(mut v, "preview", "Preview only", s.preview, Action.Preview, .Dark)
-            v.text("previewHelp", "List changes without copying or deleting.", help)
-        }
-        v.col("feedback", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
-            if s.failed {
-                let warning = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xffac94, 1.0)) })
-                v.text("error", "Sync failed", warning)
-            }
-            v.text_box("status", s.status, .Fill, .Hug, ui.StyleId.none())
-        }
-        if s.running {
-            v.button_box("stop", "Cancel", .Fill, .Fixed(42.0), primary, .Cancel)
-        } else if s.failed && s.status.contains("interface busy") {
-            v.button_box("retry", if s.preview { "Stop adb and preview" } else { "Stop adb and sync" }, .Fill, .Fixed(42.0), primary, .Retry)
-        } else {
-            v.button_box("start", if s.preview { "Preview sync" } else { "Start sync" }, .Fill, .Fixed(42.0), primary, .Start)
-        }
-    }
 }
 
 priv fn load_settings() -> Settings needs { std.sys.Fs, std.sys.Env } {
@@ -115,6 +64,13 @@ priv fn poll(mut s: Window) needs { Mac } {
 }
 
 priv fn update(mut s: Window, move action: Action, mut cmds: ui.Cmds<Action>) needs { Mac, std.sys.Env, std.sys.Fs, std.os.Libc } {
+    if action is .Save {
+        s.save_pending = false
+        save(s.prefs) catch {
+            std.sys.IoError { .. } | std.os.Errno { .. } => if !s.running { s.status = "Could not save settings." }
+        }
+        return
+    }
     if s.running {
         match move action {
             .Cancel => {
@@ -132,7 +88,8 @@ priv fn update(mut s: Window, move action: Action, mut cmds: ui.Cmds<Action>) ne
     }
     let retry = action is .Retry
     match move action {
-        .Poll | .Cancel => return
+        .Poll | .Cancel | .Save => return
+        .Edit(field) => { cmds.focus(field); return }
         .Choose => {
             let buf: [u8; 4096] = [0; 4096]
             let n = Mac.choose(mut buf)
@@ -154,5 +111,9 @@ priv fn update(mut s: Window, move action: Action, mut cmds: ui.Cmds<Action>) ne
     }
     s.failed = false
     s.status = ""
-    save(s.prefs) catch { std.sys.IoError { .. } | std.os.Errno { .. } => s.status = "Could not save settings." }
+    // Coalesce rapid field edits instead of doing a file replacement per key.
+    if !s.save_pending {
+        s.save_pending = true
+        cmds.after(std.time.Duration { ns: 80000000 }, .Save)
+    }
 }

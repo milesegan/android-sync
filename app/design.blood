@@ -1,0 +1,182 @@
+namespace androidsync
+
+priv const MINT: u32 = 0x68e5ae
+priv const INK: u32 = 0xf3f5f5
+priv const MUTED: u32 = 0xa4acb5
+priv const LINE: u32 = 0x35393e
+
+priv fn rgb(value: u32) -> ui.Color { ui.Color.from_rgb(value, 1.0) }
+
+priv fn type_style(size: f32, face: u8, color: u32) -> ui.Style {
+    ui.Style { font: ui.Font.sized(size, face), color: .Some(rgb(color)) }
+}
+
+priv fn symbol(mut v: ui.View<Action>, name: str, size: f32, color: u32) {
+    v.icon(name, name, ui.Size { w: size, h: size }, ui.IconSpec { tint: .Color(rgb(color)) })
+    v.decorative()
+}
+
+priv fn rule(mut v: ui.View<Action>) {
+    let line = v.style(ui.Style { bg: .Some(rgb(LINE)) })
+    v.rect("rule", ui.Box { h: .Fixed(1.0), style: line })
+}
+
+priv fn header(mut v: ui.View<Action>) {
+    v.row("header", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+        v.text("title", "Android Sync", v.style(type_style(23.0, ui.FACE_SEMIBOLD, INK)))
+        v.spacer("space", .Fill, .Fixed(1.0))
+        symbol(mut v, "laptopcomputer", 27.0, MUTED)
+        symbol(mut v, "arrow.right", 17.0, MINT)
+        symbol(mut v, "iphone", 24.0, MINT)
+    }
+}
+
+priv fn path_row(mut v: ui.View<Action>, source: bool, path: str, running: bool) {
+    let label = if source { "From this Mac" } else { "To your phone" }
+    v.row(label, ui.Box { align: .Center, gap: 12.0, h: .Fixed(77.0) }) { mut v =>
+        symbol(mut v, if source { "folder" } else { "iphone" }, 22.0, MINT)
+        v.col("path", ui.Box { gap: 3.0 }) { mut v =>
+            v.text("label", label, v.style(type_style(12.0, ui.FACE_MEDIUM, MUTED)))
+            let input = v.style(ui.Style {
+                bg: .Some(ui.Color.clear())
+                hover_bg: .Some(rgb(0x30353a))
+                caret_ink: .Some(rgb(MINT))
+                radius: 5.0
+                pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+                ..type_style(14.0, ui.FACE_REGULAR, if path.is_empty() { MUTED } else { INK })
+            })
+            let spec = ui.FieldSpec { h: .Fixed(25.0), style: input }
+            if running {
+                v.text_box("locked", path, .Fill, .Fixed(25.0), input)
+            } else if source {
+                v.field("mac", "Mac folder path", path, spec) { move value => Action.Source(move value) }
+            } else {
+                v.field("phone", "Phone folder", path, spec) { move value => Action.Target(move value) }
+            }
+        }
+        if source && !running {
+            let button = v.style(ui.Style {
+                bg: .Some(rgb(0x363b42)), hover_bg: .Some(rgb(0x434951))
+                radius: 7.0, text_align: .Some(.Center)
+                ..type_style(13.0, ui.FACE_MEDIUM, INK)
+            })
+            v.button_box("choose", if path.is_empty() { "Browse…" } else { "Change…" }, .Fixed(84.0), .Fixed(31.0), button, .Choose)
+        }
+        if !source && !running {
+            let field = v.scope_id().child("path").child("phone")
+            v.stack("edit", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0) }) { mut v =>
+                let edit = v.style(ui.Style {
+                    bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear())
+                    hover_bg: .Some(rgb(0x363b42)), radius: 6.0
+                })
+                v.button_box("focus", "Edit phone folder", .Fill, .Fill, edit, .Edit(field))
+                v.col("glyph", ui.Box { h: .Fill }.with_pad_all(7.0)) { mut v =>
+                    v.decorative()
+                    symbol(mut v, "pencil", 16.0, MUTED)
+                }
+            }
+        }
+    }
+}
+
+// Keep one accessible target for the full row, including the painted switch.
+priv fn option(mut v: ui.View<Action>, title: str, hint: str, on: bool, locked: bool, move action: Action) {
+    let narrow = v.width() < 420.0
+    v.stack(title, ui.Box { h: .Fixed(if narrow { 79.0 } else { 64.0 }) }) { mut v =>
+        let owner = v.scope_id().child("toggle")
+        let hit = v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            color: .Some(ui.Color.clear())
+            hover_bg: .Some(if locked { ui.Color.clear() } else { ui.Color.from_rgb(0xffffff, 0.035) })
+            radius: 8.0
+        })
+        if !locked {
+            v.button_box("toggle", title, .Fill, .Fill, hit, move action)
+            v.describe_switch(on)
+        }
+        v.row("content", ui.Box { h: .Fill, align: .Center, gap: 10.0 }.with_pad_xy(6.0, 0.0)) { mut v =>
+            if !locked { v.decorative() }
+            v.col("copy", ui.Box { gap: 4.0 }) { mut v =>
+                let name = v.style(type_style(15.0, ui.FACE_MEDIUM, if locked { MUTED } else { INK }))
+                let sub = v.style(type_style(13.0, ui.FACE_REGULAR, MUTED))
+                v.text("title", title, name)
+                v.text_box("hint", hint, .Fill, .Hug, sub)
+            }
+            let track = v.style(ui.Style {
+                bg: .Some(rgb(if on { MINT } else { 0x52585f }))
+                corners: .Capsule, focus_for: owner, opacity: if locked { 0.5 } else { 1.0 }
+                transition: .Curve(ui.motion.SNAP.enter)
+            })
+            v.row("track", ui.Box { w: .Fixed(38.0), h: .Fixed(22.0), style: track }.with_pad_all(3.0)) { mut v =>
+                if on { v.spacer("leading", .Fill, .Fill) }
+                let thumb = v.style(ui.Style {
+                    bg: .Some(rgb(if on { 0x10382b } else { INK })), corners: .Circle
+                    transition: .Curve(ui.motion.SNAP.enter)
+                })
+                v.rect("thumb", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: thumb })
+            }
+        }
+    }
+}
+
+priv fn feedback(s: Window, mut v: ui.View<Action>) {
+    let idle = s.status.is_empty()
+    let warning = s.failed || s.status == "Could not save settings."
+    let color = if warning { 0xffb090u32 } else if idle { MUTED } else { MINT }
+    let icon = if s.status == "Sync cancelled." { "xmark.circle" }
+        else if warning { "exclamationmark.triangle" } else if s.running { "arrow.triangle.2.circlepath" }
+        else if idle { "info.circle" } else if s.preview { "eye" } else { "checkmark.circle" }
+    let message = if !idle { s.status.clone() }
+        else if s.prefs.source.is_empty() { "Connect your phone over USB and enable USB debugging." }
+        else if s.preview { "Preview won’t change any files on your phone." }
+        else if s.prefs.prune { "Preview first to see how many files would be deleted." }
+        else { "Only new and changed files will be copied." }
+    v.row("status", ui.Box { gap: 8.0, align: .Center, min_h: 36.0 }) { mut v =>
+        symbol(mut v, icon, 16.0, color)
+        let ink = if idle { MUTED } else { color }
+        v.text_box("message", message, .Fill, .Hug, v.style(type_style(13.0, ui.FACE_REGULAR, ink)))
+    }
+}
+
+priv fn footer(s: Window, mut v: ui.View<Action>) {
+    let retry = s.failed && s.status.contains("interface busy")
+    let label = if s.running { "Cancel" }
+        else if retry { if s.preview { "Stop adb and preview" } else { "Stop adb and sync" } }
+        else if s.prefs.source.is_empty() { "Choose Mac folder…" }
+        else if s.preview { "Preview sync" } else { "Start sync" }
+    let action: Action = if s.running { .Cancel } else if retry { .Retry }
+        else if s.prefs.source.is_empty() { .Choose } else { .Start }
+    let primary = v.style(ui.Style {
+        bg: .Some(rgb(if s.running { 0x343a40 } else { MINT }))
+        hover_bg: .Some(rgb(if s.running { 0x424950 } else { 0x86efc0 }))
+        pressed_bg: .Some(rgb(if s.running { 0x292e33 } else { 0x4dcc98 }))
+        radius: 10.0, text_align: .Some(.Center)
+        pad: ui.Insets { left: 8.0, top: 12.0, right: 8.0, bottom: 12.0 }
+        ..type_style(15.0, ui.FACE_SEMIBOLD, if s.running { INK } else { 0x0a2b20 })
+    })
+    v.button_box("action", label, .Fill, .Fixed(44.0), primary, move action)
+}
+
+priv fn draw(s: Window, mut v: ui.View<Action>) {
+    let panel = v.style(ui.Style { bg: .Some(rgb(0x22262b)), border: .Some(rgb(LINE)), radius: 14.0, border_w: 1.0 })
+    let bg = v.style(ui.Style { bg: .Some(rgb(0x16191d)) })
+    let gutter: f32 = if v.width() < 420.0 { 14.0 } else { 24.0 }
+    let pad = ui.Insets { left: gutter, right: gutter, top: 35.0, bottom: 22.0 }
+    v.col("window", ui.Box { h: .Fill, gap: 14.0, style: bg, pad }) { mut v =>
+        header(mut v)
+        v.scroll("form", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            v.col("paths", ui.Box { style: panel }.with_pad_xy(16.0, 0.0)) { mut v =>
+                path_row(mut v, true, s.prefs.source, s.running)
+                rule(mut v)
+                path_row(mut v, false, s.prefs.target, s.running)
+            }
+            v.col("options", ui.Box {}) { mut v =>
+                option(mut v, "Delete extra files", "Remove files from the phone that aren’t on this Mac.", s.prefs.prune, s.running, .Prune)
+                option(mut v, "Preview only", "Check for changes without copying or deleting.", s.preview, s.running, .Preview)
+            }
+        }
+        rule(mut v)
+        v.scroll("result", ui.Box { h: .Fixed(38.0) }) { mut v => feedback(s, mut v) }
+        footer(s, mut v)
+    }
+}
