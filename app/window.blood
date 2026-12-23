@@ -30,18 +30,6 @@ priv struct Window {
     save_pending: bool = false
     pending: std.bytes.Bytes = std.bytes.Bytes.new()
 }
-
-priv fn load_settings() -> Settings needs { std.sys.Fs, std.sys.Env } {
-    try { std.json.decode<Settings>(std.sys.Fs.read_text("${data_dir()}/settings.json")?)? } catch {
-        std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => Settings {}
-    }
-}
-
-priv fn save(prefs: Settings) needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
-    std.sys.Fs.make_dir_all(data_dir())?
-    std.os.replace_file("${data_dir()}/settings.json", std.json.encode(prefs), .RenameOnly)?
-}
-
 priv fn poll(mut s: Window) needs { Mac } {
     let buf: [u8; 8192] = [0; 8192]
     for _ in 0..8 {
@@ -66,7 +54,7 @@ priv fn poll(mut s: Window) needs { Mac } {
 priv fn update(mut s: Window, move action: Action, mut cmds: ui.Cmds<Action>) needs { Mac, std.sys.Env, std.sys.Fs, std.os.Libc } {
     if action is .Save {
         s.save_pending = false
-        save(s.prefs) catch {
+        save_settings("${data_dir()}/settings.json", s.prefs) catch {
             std.sys.IoError { .. } | std.os.Errno { .. } => if !s.running { s.status = "Could not save settings." }
         }
         return
