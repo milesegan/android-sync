@@ -48,6 +48,7 @@ priv struct Entry {
     kind: Kind
     size: u64 = 0
     time: u64 = 0
+    snapshot: Option<std.sys.Stat> = .None
 }
 
 priv struct Tree {
@@ -73,7 +74,7 @@ priv fn scan(root: str, prefix: str, mut tree: Tree) needs { std.sys.Fs, std.os.
             scan(root, "$path/", mut tree)?
         } else {
             let seconds = std.num.max(0, info.modified.ns / 1000000000)
-            add_entry(mut tree, Entry { path, kind: .File, size: info.len, time: seconds.to_u64() })?
+            add_entry(mut tree, Entry { path, kind: .File, size: info.len, time: seconds.to_u64(), snapshot: .Some(info) })?
         }
     }
 }
@@ -114,18 +115,28 @@ priv struct Plan {
     bytes: u64 = 0
 }
 
-priv fn keep(local: Tree, key: str) -> bool {
+// An extra directory containing a protected entry must survive too. This
+// lets a real rmdir failure surface instead of masking all errors as "not empty".
+priv fn retain(local: Tree, key: str, kind: Kind, mut parents: Set<str>) -> bool {
     if local.items.contains(key) { return true }
+    let kept = kind is .Skip
     let prefix = ""
     for part in key.split("/") {
-        if part.starts_with(".") { return true }
+        if part.starts_with(".") { kept = true }
         prefix.push(part)
         if local.items.get_view(prefix) is .Some(item) {
-            if item.kind is .Skip { return true }
+            if item.kind is .Skip { kept = true }
         }
         prefix.push("/")
     }
-    false
+    if kept {
+        let parent = key.clone()
+        while parent.contains("/") {
+            parent = std.path.parent(parent) ?? ""
+            if !parents.insert(parent.clone()) { break }
+        }
+    }
+    kept
 }
 
 priv fn compare(local: Tree, phone: Tree, prune: bool) -> Plan fails { adb.client.Error } {
@@ -148,12 +159,15 @@ priv fn compare(local: Tree, phone: Tree, prune: bool) -> Plan fails { adb.clien
         }
     }
     if prune {
+        let parents: Set<str> = Set.new()
+        let dirs: Vec<str> = []
         for key in phone.items.keys_view() {
-            if keep(local, key) { continue }
             let .Some(item) = phone.items.get_view(key) else { continue }
-            if item.kind is .Dir { plan.empty.push(item.path.clone()) }
+            if retain(local, key, item.kind, mut parents) { continue }
+            if item.kind is .Dir { dirs.push(item.path.clone()) }
             if item.kind is .File { plan.remove.push(item.path.clone()) }
         }
+        plan.empty = dirs.filter { path => !parents.contains(std.text.lower(path)) }
         // Pop in reverse lexical order so descendants precede parents.
         plan.empty.sort()
     }

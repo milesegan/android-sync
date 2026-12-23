@@ -1,6 +1,7 @@
 // The system folder picker and cancellable child-process handles live on
 // the main thread. The child is the same Blood binary running --sync/--preview.
 #import <AppKit/AppKit.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -44,11 +45,21 @@ int32_t android_start(const char *bytes, size_t length, int32_t preview, int32_t
 
 // Positive values are bytes, zero means still running, negative means exited.
 int32_t android_poll(char *out, size_t capacity) {
-    if (!worker) return -2;
+    if (!worker) return -4;
     ssize_t n = read(progress.fileDescriptor, out, capacity);
     if (n > 0) return (int32_t)n;
-    if (worker.running || (n < 0 && errno == EINTR)) return 0;
-    int32_t code = worker.terminationStatus == 0 ? -1 : -2;
+    // The worker can write its last line and exit between read and isRunning.
+    // Don't discard unread bytes on EAGAIN. Wait for EOF and the exit status.
+    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
+    if (worker.running) return 0;
+    int32_t code = -4; // interrupted, unreadable pipe or unexpected exit
+    if (n == 0 && worker.terminationReason == NSTaskTerminationReasonExit) {
+        switch (worker.terminationStatus) {
+            case 0: code = -1; break; // success
+            case 1: code = -2; break; // reported error
+            case 3: code = -3; break; // USB interface busy
+        }
+    }
     [progress closeFile];
     progress = nil;
     worker = nil;

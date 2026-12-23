@@ -29,23 +29,24 @@ priv fn apply_paths(mut link: adb.client.Multiplexer, action: str, root: str, pa
         let q = adb.client.shell_quote("$root/${paths[index]}")
         args.push(" $q")
         if args.len() >= 12000 || i + 1 == paths.len() {
-            // Hidden files can legitimately keep a directory nonempty.
-            let suffix = if action == "rmdir" { " 2>/dev/null || true" } else { "" }
-            let _ = shell(mut link, "$action$args$suffix")?
+            let _ = shell(mut link, "$action$args")?
             args = ""
         }
+    }
+}
+
+priv fn check_source(item: Entry, current: std.sys.Stat) fails { adb.client.Error } {
+    if !(current.kind is .File) || item.snapshot != .Some(current) {
+        fail .Invalid("File changed during sync. ${item.path}")
     }
 }
 
 // SyncSession owns a separate connection. Frame SEND on our multiplexed
 // connection instead so every operation targets the same authorized phone.
 priv fn upload(mut link: adb.client.Multiplexer, id: u32, source: str, dest: str, item: Entry) needs { std.sys.Fs, std.sys.Net } fails { adb.client.Error, std.sys.IoError } {
-    let fd = std.sys.Fs.open(source, .Read)?
+    let fd = std.sys.Fs.open(source, .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)
-    let info = std.sys.Fs.stat_fd(fd)?
-    if !(info.kind is .File) || info.len != item.size {
-        fail .Invalid("File changed during sync. $source")
-    }
+    check_source(item, std.sys.Fs.stat_fd(fd)?)?
     link.send(id, adb.client.sync_frame("SEND", "$dest,33188")?)?
     let block = std.bytes.Bytes.with_capacity(65536)
     let count: u64 = 0
@@ -54,7 +55,9 @@ priv fn upload(mut link: adb.client.Multiplexer, id: u32, source: str, dest: str
         count += block.len()
         block.clear()
     }
-    if count != item.size || std.sys.Fs.stat_fd(fd)?.modified != info.modified {
+    check_source(item, std.sys.Fs.stat_fd(fd)?)?
+    check_source(item, std.sys.Fs.lstat(source)?)?
+    if count != item.size {
         fail .Invalid("File changed during sync. $source")
     }
     block.push_str("DONE")
@@ -100,9 +103,28 @@ priv fn publish_batch(mut link: adb.client.Multiplexer, batch: str, bulk: bool) 
     false
 }
 
-priv fn publish(mut link: adb.client.Multiplexer, root: str, local: Tree) needs { std.sys.Net } fails { adb.client.Error, std.sys.IoError } {
+priv fn sql_literal(value: str) -> str {
+    "'${value.replace("'", "''")}'"
+}
+
+// '/' sorts immediately before '0'. Use a range rather than LIKE so folder
+// names containing percent or underscore cannot match another directory.
+priv fn pending_query(root: str) -> str {
+    let start = sql_literal("$root/")
+    let end = sql_literal("${root}0")
+    let filter = "_data COLLATE NOCASE >= $start AND _data COLLATE NOCASE < $end AND $PENDING"
+    "content query --uri $FILES --projection _id --extra 'android\\:query-arg-match-pending:i:1' --extra 'android\\:query-arg-limit:i:1' --where ${adb.client.shell_quote(filter)}"
+}
+
+priv fn publish(mut link: adb.client.Multiplexer, root: str, local: Tree, copied: bool) needs { std.sys.Net } fails { adb.client.Error, std.sys.IoError } {
     let resolved = shell(mut link, "if [ \"$(getprop ro.build.version.sdk)\" -ge 30 ]; then realpath ${adb.client.shell_quote(root)}; fi")?.trim()
     if !resolved.starts_with("/storage/") { return }
+    // A cancelled run can leave pending music even when every file matches.
+    // Only an explicit empty query result permits skipping exact-path updates.
+    if !copied {
+        let reply = shell(mut link, "${pending_query(resolved)} || echo unsupported")?
+        if reply.trim() == "No result found." { return }
+    }
     let bulk = true
     let batch = ""
     let count: u64 = 0
@@ -111,7 +133,7 @@ priv fn publish(mut link: adb.client.Multiplexer, root: str, local: Tree) needs 
         if !(item.kind is .File) { continue }
         let path = "$resolved/${item.path}"
         if count > 0 { batch.push(",") }
-        batch.push("'${path.replace("'", "''")}'")
+        batch.push(sql_literal(path))
         count += 1
         if count == 64 || batch.len() >= 12000 {
             bulk = publish_batch(mut link, batch, bulk)?
@@ -187,9 +209,11 @@ priv fn sync(prefs: Settings, preview: bool) needs { std.sys.Env, std.sys.Proces
         link.close_channel(id)?
     }
     report("Updating the phone’s media library…")?
-    publish(mut link, root, local)?
-    report("Removing extra files…")?
-    apply_paths(mut link, "rm -f", root, plan.remove)?
-    apply_paths(mut link, "rmdir", root, plan.empty)?
+    publish(mut link, root, local, !plan.copies.is_empty())?
+    if !plan.remove.is_empty() || !plan.empty.is_empty() {
+        report("Removing extra files…")?
+        apply_paths(mut link, "rm -f", root, plan.remove)?
+        apply_paths(mut link, "rmdir", root, plan.empty)?
+    }
     report("Synced   ${plan.copies.len()} copied  ·  ${plan.bytes} bytes  ·  ${plan.remove.len()} deleted")?
 }

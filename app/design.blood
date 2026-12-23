@@ -139,7 +139,7 @@ priv fn feedback(s: Window, mut v: ui.View<Action>) {
 }
 
 priv fn footer(s: Window, mut v: ui.View<Action>) {
-    let retry = s.failed && s.status.contains("interface busy")
+    let retry = s.usb_busy
     let label = if s.running { "Cancel" }
         else if retry { if s.preview { "Stop adb and preview" } else { "Stop adb and sync" } }
         else if s.prefs.source.is_empty() { "Choose Mac folder…" }

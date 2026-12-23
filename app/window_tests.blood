@@ -1,0 +1,13 @@
+namespace androidsync
+
+test "worker exit status controls retry independently of filenames and errors" {
+    let s = Window { prefs: Settings {}, running: true, status: "Cannot read /music/interface busy" }
+    finish_worker(mut s, -2)
+    assert !s.running && s.failed && !s.usb_busy
+    finish_worker(mut s, -3)
+    assert s.failed && s.usb_busy
+    finish_worker(mut s, -4)
+    assert s.failed && !s.usb_busy && s.status.contains("unexpectedly")
+    finish_worker(mut s, -1)
+    assert !s.failed && !s.usb_busy
+}

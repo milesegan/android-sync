@@ -4,11 +4,11 @@ priv fn worker(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, adb.clie
     let message = try {
         let prefs = std.json.decode<Settings>(args[1])?
         if args[0].starts_with("--retry-") {
-                report("Stopping the local ADB server…")?
-                adb.client.Server.local().kill()?
-                std.sys.Clock.sleep(std.time.Duration { ns: 350000000 })
-            }
-            sync(prefs, args[0].ends_with("preview"))?
+            report("Stopping the local ADB server…")?
+            adb.client.Server.local().kill()?
+            std.sys.Clock.sleep(std.time.Duration { ns: 350000000 })
+        }
+        sync(prefs, args[0].ends_with("preview"))?
         return 0
     } catch {
         adb.client.Error.Protocol(reason) | adb.client.Error.Remote(reason) | adb.client.Error.Invalid(reason) | adb.client.Error.Unsupported(reason) => reason.clone()
@@ -20,7 +20,7 @@ priv fn worker(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, adb.clie
         "USB interface busy or access denied. Quit other Android tools or stop the local ADB server."
     } else { message.clone() }
     report(detail) catch { std.sys.IoError { .. } => return 2 }
-    1
+    if message == "libusb error -3" || message.starts_with("ADB USB interface busy") { 3 } else { 1 }
 }
 
 pub fn main() -> u8 {

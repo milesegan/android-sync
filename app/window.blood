@@ -17,7 +17,6 @@ priv enum Action {
     Start
     Cancel
     Poll
-    Save
     Retry
 }
 
@@ -27,7 +26,7 @@ priv struct Window {
     running: bool = false
     failed: bool = false
     status: str = ""
-    save_pending: bool = false
+    usb_busy: bool = false
     pending: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
@@ -42,14 +41,20 @@ priv fn save(prefs: Settings) needs { std.sys.Fs, std.sys.Env, std.os.Libc } fai
     std.os.replace_file("${data_dir()}/settings.json", std.json.encode(prefs), .RenameOnly)?
 }
 
+priv fn finish_worker(mut s: Window, result: i32) {
+    s.running = false
+    s.failed = result != -1
+    s.usb_busy = result == -3
+    if result == -4 { s.status = "Sync stopped unexpectedly. Check the connection and try again." }
+}
+
 priv fn poll(mut s: Window) needs { Mac } {
     let buf: [u8; 8192] = [0; 8192]
     for _ in 0..8 {
         let n = Mac.poll(mut buf)
         if n == 0 { break }
         if n < 0 {
-            s.running = false
-            s.failed = n != -1
+            finish_worker(mut s, n)
             break
         }
         for i in 0..n.to_u64() {
@@ -64,13 +69,6 @@ priv fn poll(mut s: Window) needs { Mac } {
 }
 
 priv fn update(mut s: Window, move action: Action, mut cmds: ui.Cmds<Action>) needs { Mac, std.sys.Env, std.sys.Fs, std.os.Libc } {
-    if action is .Save {
-        s.save_pending = false
-        save(s.prefs) catch {
-            std.sys.IoError { .. } | std.os.Errno { .. } => if !s.running { s.status = "Could not save settings." }
-        }
-        return
-    }
     if s.running {
         match move action {
             .Cancel => {
@@ -86,9 +84,10 @@ priv fn update(mut s: Window, move action: Action, mut cmds: ui.Cmds<Action>) ne
         }
         return
     }
-    let retry = action is .Retry
+    let preview_only = action is .Preview
+    let retry = action is .Retry && s.usb_busy
     match move action {
-        .Poll | .Cancel | .Save => return
+        .Poll | .Cancel => return
         .Edit(field) => { cmds.focus(field); return }
         .Choose => {
             let buf: [u8; 4096] = [0; 4096]
@@ -101,6 +100,7 @@ priv fn update(mut s: Window, move action: Action, mut cmds: ui.Cmds<Action>) ne
         .Prune => s.prefs.prune = !s.prefs.prune
         .Preview => s.preview = !s.preview
         .Start | .Retry => {
+            s.usb_busy = false
             s.pending.clear()
             s.running = Mac.start(std.json.encode(s.prefs), if s.preview { 1 } else { 0 }, if retry { 1 } else { 0 }) == 0
             s.failed = !s.running
@@ -111,9 +111,11 @@ priv fn update(mut s: Window, move action: Action, mut cmds: ui.Cmds<Action>) ne
     }
     s.failed = false
     s.status = ""
-    // Coalesce rapid field edits instead of doing a file replacement per key.
-    if !s.save_pending {
-        s.save_pending = true
-        cmds.after(std.time.Duration { ns: 80000000 }, .Save)
+    s.usb_busy = false
+    // A queued save can be lost on quit. Preview is deliberately session-only.
+    if !preview_only {
+        save(s.prefs) catch {
+            std.sys.IoError { .. } | std.os.Errno { .. } => s.status = "Could not save settings."
+        }
     }
 }
