@@ -70,15 +70,15 @@ jobs:
           codesign --verify --deep --strict "$RUNNER_TEMP/image/Android Sync.app"
           ditto "$RUNNER_TEMP/image/Android Sync.app" "build/Android Sync.app"
 
-      - name: Install Blood 0.0.19 and native dependencies
+      - name: Install Blood 0.0.24 and native dependencies
         if: "!inputs.promote_tag"
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
-          archive=blood-0.0.19-macos-arm64.tar.gz
+          archive=blood-0.0.24-macos-arm64.tar.gz
           curl --fail --location --retry 3 -o "$RUNNER_TEMP/$archive" \
-            "https://github.com/anomalyco/blood/releases/download/v0.0.19/$archive"
-          echo "7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128  $RUNNER_TEMP/$archive" | shasum -a 256 -c -
+            "https://github.com/anomalyco/blood/releases/download/v0.0.24/$archive"
+          echo "092cfc0b1a1b47b59e237d0ccf419a0c39ccc57e2f88b348fea947490574fac7  $RUNNER_TEMP/$archive" | shasum -a 256 -c -
           mkdir "$RUNNER_TEMP/blood"
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"

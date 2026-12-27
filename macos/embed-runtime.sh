@@ -12,7 +12,8 @@ cp -L "$usb/lib/libusb-1.0.dylib" "$ssl/lib/libssl.dylib" "$ssl/lib/libcrypto.dy
 cp "$ssl/bin/openssl" "$bin/"
 cp "$usb/COPYING" "$resources/libusb-LICENSE.txt"
 cp "$ssl/LICENSE.txt" "$resources/OpenSSL-LICENSE.txt"
-cp .blood/pkgs/*/blood/../LICENSE "$resources/adb-client-LICENSE.txt"
+adb_client=$(blood pkg info adb.client --json | plutil -extract cache_path raw -)
+cp "$adb_client/LICENSE" "$resources/adb-client-LICENSE.txt"
 chmod u+w "$lib/"*.dylib "$bin/openssl"
 
 # Homebrew bottles link to absolute Cellar paths. Use paths relative to

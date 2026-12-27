@@ -105,13 +105,13 @@ priv fn option(mut v: ui.View<Action>, title: str, hint: str, on: bool, locked: 
             let track = v.style(ui.Style {
                 bg: .Some(rgb(if on { MINT } else { 0x52585f }))
                 corners: .Capsule, focus_for: owner, opacity: if locked { 0.5 } else { 1.0 }
-                transition: .Curve(ui.motion.SNAP.enter)
+                transition: .Curve(motion.SNAP.enter)
             })
             v.row("track", ui.Box { w: .Fixed(38.0), h: .Fixed(22.0), style: track }.with_pad_all(3.0)) { mut v =>
                 if on { v.spacer("leading", .Fill, .Fill) }
                 let thumb = v.style(ui.Style {
                     bg: .Some(rgb(if on { 0x10382b } else { INK })), corners: .Circle
-                    transition: .Curve(ui.motion.SNAP.enter)
+                    transition: .Curve(motion.SNAP.enter)
                 })
                 v.rect("thumb", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: thumb })
             }
