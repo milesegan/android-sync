@@ -1,15 +1,26 @@
 Package {
     name: "androidsync"
     entry: "androidsync.main"
+    toolchain: "0.0.30"
     ffi: Ffi {
         symbols: ["android_runtime", "android_choose", "android_start", "android_poll", "android_cancel"]
-        macos: Link { c_sources: ["macos/bridge.m"], c_flags: ["-fobjc-arc"], frameworks: ["AppKit"] }
+        links: [
+            Link {
+                target: "macos"
+                c_sources: ["macos/bridge.m"]
+                c_flags: ["-fobjc-arc"]
+                frameworks: ["AppKit"]
+            }
+        ]
     }
     src: "app"
     deps: [
-        Dep { name: "adb.client", source: .Git { url: "https://github.com/milesegan/blood-adb-client", rev: "b4239aa185a400fde70756860a89115a88d3a86f" }, allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler] }
+        Dep { name: "adb.client", source: .Git { url: "https://github.com/milesegan/blood-adb-client", rev: "4eb5e2f1a9a277591a0e9461669d431559bcf3ab", path: "blood" }, allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler] }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "motion", source: .Blood }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    grants: [
+        Grant { via: ["adb.client", "log"], source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
     ]
 }

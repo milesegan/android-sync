@@ -16,7 +16,7 @@ When switching from Tauri, set both paths again and preview before syncing.
 ## Build and run the Blood app
 
 Use an Apple silicon Mac with macOS 15 or later, the Xcode command line
-tools, [Blood 0.0.24](https://github.com/anomalyco/blood), libusb, and
+tools, [Blood 0.0.30](https://github.com/anomalyco/blood), libusb, and
 OpenSSL. Install the Homebrew dependencies **before** compiling so the ADB
 library detects the libusb headers.
 
@@ -33,11 +33,6 @@ open "build/Android Sync.app"
 For a faster development build, use `./bundle.sh --dev`. The bundle is
 ad hoc signed for local use and loads the Homebrew libraries at runtime.
 The app uses a dark window and has no automatic updater.
-
-Use the scoped check and lint commands above with Blood 0.0.24. Unscoped
-checks also validate the upstream ADB command-line entry point, which
-provides `std.sys.Host` outside this package's program root. The app
-doesn't call that entry point.
 
 ## Sync a folder
 

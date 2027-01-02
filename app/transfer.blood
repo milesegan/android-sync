@@ -172,7 +172,7 @@ priv fn identity() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.
     path
 }
 
-priv fn sync(prefs: Settings, preview: bool) needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Stdio, adb.client.NativeTransport, std.os.Libc } fails { adb.client.Error, std.sys.IoError } {
+priv fn sync(prefs: Settings, preview: bool) needs { std.sys.Stdio, adb.client.DirectCapabilities } fails { adb.client.Error, std.sys.IoError } {
     let root = normalize(prefs.target)?
     if prefs.prune && protected(root) { fail .Invalid("Deletion is disabled at storage roots. Choose a subfolder.") }
     if !prefs.source.starts_with("/") { fail .Invalid("Choose a folder on this Mac.") }
