@@ -21,14 +21,95 @@ priv enum Action {
     Retry
 }
 
+@derive(Copy, Eq, Show)
+priv enum WorkerResult {
+    Success
+    Failed
+    UsbBusy
+    Interrupted
+}
+
+@derive(Eq, Hash, Show)
+priv enum SyncResult {
+    Message { message: str }
+    Preview { copies: u64, bytes: u64, removes: u64 }
+    Synced { copies: u64, bytes: u64, removes: u64 }
+}
+
+@derive(Eq, Hash, Show)
+priv enum SyncStatus {
+    Idle
+    Running { message: str, outcome: Option<SyncResult> }
+    Done { result: SyncResult }
+    Cancelled
+    Failed { message: str, usb_busy: bool }
+}
+
 priv struct Window {
     prefs: Settings
     preview: bool = false
-    running: bool = false
-    failed: bool = false
-    status: str = ""
-    usb_busy: bool = false
+    status: SyncStatus = SyncStatus.Idle
     pending: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+// C return codes from macos/bridge.m: -1 success, -2 reported error,
+// -3 USB interface busy, -4 interrupted or unexpected child exit.
+priv fn worker_result(code: i32) -> WorkerResult {
+    match code {
+        -1 => .Success
+        -2 => .Failed
+        -3 => .UsbBusy
+        _ => .Interrupted
+    }
+}
+
+priv fn running_status() -> SyncStatus {
+    .Running { message: "Starting…", outcome: Option.None }
+}
+
+priv fn status_after_event(status: SyncStatus, event: WorkerEvent) -> SyncStatus {
+    match status {
+        .Running { message, outcome } => match event {
+            .Progress { message: next } => .Running { message: next.clone(), outcome: outcome.clone() }
+            .Preview { copies, bytes, removes } => .Running { message: message.clone(), outcome: Option.Some(SyncResult.Preview { copies, bytes, removes }) }
+            .Synced { copies, bytes, removes } => .Running { message: message.clone(), outcome: Option.Some(SyncResult.Synced { copies, bytes, removes }) }
+        }
+        .Idle => .Idle
+        .Done { result } => .Done { result: result.clone() }
+        .Cancelled => .Cancelled
+        .Failed { message, usb_busy } => .Failed { message: message.clone(), usb_busy }
+    }
+}
+
+priv fn status_text(status: SyncStatus) -> str {
+    match status {
+        .Running { message, .. } => message.clone()
+        .Failed { message, .. } => message.clone()
+        .Done { result: SyncResult.Message { message } } => message.clone()
+        .Done { .. } => "Sync finished."
+        .Cancelled => "Sync cancelled."
+        .Idle => ""
+    }
+}
+
+priv fn finish_status(status: SyncStatus, result: WorkerResult) -> SyncStatus {
+    if !(status is .Running { .. }) { return status.clone() }
+    match result {
+        .Success => match status {
+            .Running { message, outcome } => match outcome {
+                .Some(done) => .Done { result: done.clone() }
+                .None => .Done { result: SyncResult.Message { message: message.clone() } }
+            }
+            _ => status
+        }
+        .Failed => .Failed { message: status_text(status), usb_busy: false }
+        .UsbBusy => .Failed { message: status_text(status), usb_busy: true }
+        .Interrupted => .Failed { message: "Sync stopped unexpectedly. Check the connection and try again.", usb_busy: false }
+    }
+}
+
+priv fn finish_worker(mut s: Window, code: i32) {
+    s.status = finish_status(s.status, worker_result(code))
 }
 
 priv fn load_settings() -> Settings needs { std.sys.Fs, std.sys.Env } {
@@ -37,16 +118,45 @@ priv fn load_settings() -> Settings needs { std.sys.Fs, std.sys.Env } {
     }
 }
 
-priv fn save(prefs: Settings) needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+priv fn save(prefs: Settings) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(data_dir())?
-    std.os.replace_file("${data_dir()}/settings.json", std.json.encode(prefs), .RenameOnly)?
+    let data = std.json.encode(prefs)
+    std.sys.Fs.write_atomic("${data_dir()}/settings.json", std.bytes.of_str(data))?
 }
 
-priv fn finish_worker(mut s: Window, result: i32) {
-    s.running = false
-    s.failed = result != -1
-    s.usb_busy = result == -3
-    if result == -4 { s.status = "Sync stopped unexpectedly. Check the connection and try again." }
+priv fn apply_event(mut s: Window, event: WorkerEvent) {
+    s.status = status_after_event(s.status, event)
+}
+
+priv fn reject_progress_line(mut s: Window) {
+    if s.status is .Running { .. } {
+        let outcome: Option<SyncResult> = match s.status {
+            .Running { outcome, .. } => outcome.clone()
+            _ => Option.None
+        }
+        s.status = .Running { message: "Invalid progress message from worker.", outcome }
+    }
+}
+
+priv fn apply_event_line(mut s: Window, line: str) {
+    let event: Option<WorkerEvent> = try std.json.decode<WorkerEvent>(line)
+    let .Some(event) = event else {
+        reject_progress_line(mut s)
+        return
+    }
+    apply_event(mut s, event)
+}
+
+priv fn apply_bytes(mut s: Window, bytes: [u8]) {
+    for i in 0..bytes.len() {
+        if bytes[i] == '\n' {
+            let line = std.text.from_utf8_lossy(s.pending)
+            s.pending.clear()
+            apply_event_line(mut s, line)
+        } else {
+            s.pending.push_byte(bytes[i])
+        }
+    }
 }
 
 priv fn poll(mut s: Window) needs { Mac } {
@@ -58,35 +168,29 @@ priv fn poll(mut s: Window) needs { Mac } {
             finish_worker(mut s, n)
             break
         }
-        for i in 0..n.to_u64() {
-            if buf[i] == '\n' {
-                s.status = std.text.from_utf8_lossy(s.pending)
-                s.pending.clear()
-            } else {
-                s.pending.push_byte(buf[i])
-            }
-        }
+        apply_bytes(mut s, buf[0..n.to_u64()])
     }
 }
 
-priv fn update(mut s: Window, move action: Action, mut cmds: ui.Cmds<Action>) needs { Mac, std.sys.Env, std.sys.Fs, std.os.Libc } {
-    if s.running {
+priv fn update(mut s: Window, move action: Action, mut cmds: ui.Cmds<Action>) needs { Mac, std.sys.Env, std.sys.Fs } {
+    if s.status is .Running { .. } {
         match move action {
             .Cancel => {
                 Mac.cancel()
-                s.running = false
-                s.status = "Sync cancelled."
+                s.status = .Cancelled
             }
             .Poll => {
                 poll(mut s)
-                if s.running { cmds.after(std.time.Duration { ns: 100000000 }, .Poll) }
+                if s.status is .Running { .. } {
+                    cmds.after(std.time.millis(100), .Poll)
+                }
             }
             _ => ()
         }
         return
     }
     let preview_only = action is .Preview
-    let retry = action is .Retry && s.usb_busy
+    let retry = action is .Retry && (s.status is .Failed { usb_busy: true, .. })
     match move action {
         .Poll | .Cancel => return
         .Edit(field) => { cmds.focus(field); return }
@@ -101,22 +205,24 @@ priv fn update(mut s: Window, move action: Action, mut cmds: ui.Cmds<Action>) ne
         .Prune => s.prefs.prune = !s.prefs.prune
         .Preview => s.preview = !s.preview
         .Start | .Retry => {
-            s.usb_busy = false
             s.pending.clear()
-            s.running = Mac.start(std.json.encode(s.prefs), if s.preview { 1 } else { 0 }, if retry { 1 } else { 0 }) == 0
-            s.failed = !s.running
-            s.status = if s.running { "Starting…" } else { "Could not start sync." }
-            if s.running { cmds.after(std.time.Duration { ns: 100000000 }, .Poll) }
+            let started = Mac.start(std.json.encode(s.prefs), if s.preview { 1 } else { 0 }, if retry { 1 } else { 0 }) == 0
+            s.status = if started {
+                running_status()
+            } else {
+                .Failed { message: "Could not start sync.", usb_busy: false }
+            }
+            if started {
+                cmds.after(std.time.millis(100), .Poll)
+            }
             return
         }
     }
-    s.failed = false
-    s.status = ""
-    s.usb_busy = false
+    s.status = .Idle
     // A queued save can be lost on quit. Preview is deliberately session-only.
     if !preview_only {
         save(s.prefs) catch {
-            std.sys.IoError { .. } | std.os.Errno { .. } => s.status = "Could not save settings."
+            std.sys.IoError { .. } => s.status = .Failed { message: "Could not save settings.", usb_busy: false }
         }
     }
 }

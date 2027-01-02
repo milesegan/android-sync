@@ -1,13 +1,232 @@
 namespace androidsync
 
 test "worker exit status controls retry independently of filenames and errors" {
-    let s = Window { prefs: Settings {}, running: true, status: "Cannot read /music/interface busy" }
+    let s = Window { prefs: Settings {} }
+    s.status = .Running { message: "Cannot read /music/interface busy", outcome: .None }
     finish_worker(mut s, -2)
-    assert !s.running && s.failed && !s.usb_busy
+    assert s.status is .Failed { usb_busy: false, .. }
+    assert status_text(s.status) == "Cannot read /music/interface busy"
+    s.status = .Running { message: "busy", outcome: .None }
     finish_worker(mut s, -3)
-    assert s.failed && s.usb_busy
+    assert s.status is .Failed { usb_busy: true, .. }
+    s.status = .Running { message: "running", outcome: .None }
     finish_worker(mut s, -4)
-    assert s.failed && !s.usb_busy && s.status.contains("unexpectedly")
+    assert s.status is .Failed { usb_busy: false, .. } && status_text(s.status).contains("unexpectedly")
+    s.status = .Running { message: "done", outcome: .None }
     finish_worker(mut s, -1)
-    assert !s.failed && !s.usb_busy
+    assert s.status is .Done { result: .Message { .. } }
+}
+
+priv fn draw_event(mut t: std.Tape) -> WorkerEvent {
+    let kind = t.pick(3)
+    if kind == 0 {
+        .Progress { message: t.ascii(24) }
+    } else if kind == 1 {
+        .Preview { copies: t.uint_span(0, 100), bytes: t.uint_span(0, 10000), removes: t.uint_span(0, 100) }
+    } else {
+        .Synced { copies: t.uint_span(0, 100), bytes: t.uint_span(0, 10000), removes: t.uint_span(0, 100) }
+    }
+}
+
+test "worker events survive JSON round-trips" {
+    verify.property(name: "worker_event_json", seed: 61, trials: 200, shrink_replays: 256) { mut t =>
+        let event = draw_event(mut t)
+        let encoded = std.json.encode(event)
+        let maybe: Option<WorkerEvent> = try std.json.decode<WorkerEvent>(encoded)
+        let .Some(decoded) = maybe else { return false }
+        decoded == event
+    }
+}
+
+test "chunked worker progress decodes identically to the whole stream" {
+    verify.property(name: "worker_stream_framing", seed: 71, trials: 200, shrink_replays: 256) { mut t =>
+        let count = t.uint_span(1, 4)
+        let events: Vec<WorkerEvent> = []
+        let stream = ""
+        for _ in 0..count {
+            let event = draw_event(mut t)
+            stream.push("${std.json.encode(event)}\n")
+            events.push(move event)
+        }
+        let bytes = std.bytes.of_str(stream)
+        let expected = Window { prefs: Settings {} }
+        expected.status = .Running { message: "", outcome: .None }
+        for event in move events { apply_event(mut expected, event) }
+        let whole = Window { prefs: Settings {} }
+        whole.status = .Running { message: "", outcome: .None }
+        apply_bytes(mut whole, bytes)
+        let chunked = Window { prefs: Settings {} }
+        chunked.status = .Running { message: "", outcome: .None }
+        let at: u64 = 0
+        while at < bytes.len() {
+            let step = std.num.min(bytes.len() - at, t.uint_span(1, 7))
+            apply_bytes(mut chunked, bytes.view_of()[at..at + step])
+            at += step
+        }
+        expected.status == whole.status && expected.status == chunked.status
+    }
+}
+
+test "worker events remain ignored when no worker is running" {
+    verify.property(name: "worker_idle_events", seed: 73, trials: 100, shrink_replays: 128) { mut t =>
+        let event = draw_event(mut t)
+        let s = Window { prefs: Settings {} }
+        apply_event(mut s, event)
+        s.status == .Idle
+    }
+}
+
+test "application errors classify USB contention and transport failures" {
+    let busy = map_adb_error(adb.client.Error.Remote("ADB USB interface busy; another ADB client may own it"))
+    assert usb_busy(busy) && sync_error_message(busy).starts_with("ADB USB interface busy")
+    let legacy = map_adb_error(adb.client.Error.Remote("libusb error -3"))
+    assert usb_busy(legacy) && sync_error_message(legacy).starts_with("USB interface busy or access denied.")
+    let other = map_adb_error(adb.client.Error.Remote("phone command failed"))
+    assert !usb_busy(other) && sync_error_message(other) == "phone command failed"
+    let disconnected = map_adb_error(adb.client.Error.Disconnected)
+    assert !usb_busy(disconnected)
+    assert sync_error_message(disconnected) == "The Android device disconnected."
+}
+
+@derive(Copy)
+priv struct LifecycleModel {}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum LifecycleAction {
+    Start
+    StartFail
+    Cancel
+    Progress
+    Preview
+    Synced
+    Succeed
+    Fail
+    Busy
+    Interrupt
+}
+
+priv fn lifecycle_step(status: SyncStatus, action: LifecycleAction) -> Option<SyncStatus> {
+    if status is .Running { .. } {
+        match action {
+            .Cancel => .Some(.Cancelled)
+            .Progress => .Some(status_after_event(status, WorkerEvent.Progress { message: "working" }))
+            .Preview => .Some(status_after_event(status, WorkerEvent.Preview { copies: 2, bytes: 128, removes: 1 }))
+            .Synced => .Some(status_after_event(status, WorkerEvent.Synced { copies: 2, bytes: 128, removes: 1 }))
+            .Succeed => .Some(finish_status(status, .Success))
+            .Fail => .Some(finish_status(status, .Failed))
+            .Busy => .Some(finish_status(status, .UsbBusy))
+            .Interrupt => .Some(finish_status(status, .Interrupted))
+            _ => .None
+        }
+    } else {
+        match action {
+            .Start => .Some(running_status())
+            .StartFail => .Some(.Failed { message: "Could not start sync.", usb_busy: false })
+            _ => .None
+        }
+    }
+}
+
+impl verify.Model<SyncStatus, LifecycleAction> for LifecycleModel {
+    fn init(_m: Self, mut out: Vec<SyncStatus>) {
+        out.push(.Idle)
+    }
+
+    fn actions(_m: Self, s: SyncStatus, mut out: Vec<LifecycleAction>) {
+        if s is .Running { .. } {
+            out.push(.Cancel)
+            out.push(.Progress)
+            out.push(.Preview)
+            out.push(.Synced)
+            out.push(.Succeed)
+            out.push(.Fail)
+            out.push(.Busy)
+            out.push(.Interrupt)
+        } else {
+            out.push(.Start)
+            out.push(.StartFail)
+        }
+    }
+
+    fn step(_m: Self, s: SyncStatus, a: LifecycleAction) -> Option<SyncStatus> {
+        lifecycle_step(s, a)
+    }
+
+    fn check(_m: Self, s: SyncStatus, mut broken: Vec<verify.FailureId>) {
+        let valid = match s {
+            .Running { message, .. } | .Failed { message, .. } => !message.is_empty()
+            .Done { result: .Message { message } } => !message.is_empty()
+            .Idle | .Cancelled | .Done { .. } => true
+        }
+        if !valid {
+            broken.push(verify.FailureId.invariant("status_message", verify.FailureKind.Custom("empty")))
+        }
+    }
+}
+
+impl verify.Named<LifecycleAction> for LifecycleModel {
+    fn action_name(_m: Self, action: LifecycleAction) -> str {
+        match action {
+            .Start => "start"
+            .StartFail => "start-fail"
+            .Cancel => "cancel"
+            .Progress => "progress"
+            .Preview => "preview"
+            .Synced => "synced"
+            .Succeed => "succeed"
+            .Fail => "fail"
+            .Busy => "busy"
+            .Interrupt => "interrupt"
+        }
+    }
+}
+
+priv struct LifecycleSut {
+    status: SyncStatus = SyncStatus.Idle
+}
+
+impl verify.Sut<SyncStatus, LifecycleAction> for LifecycleSut {
+    fn reset(mut sut: Self) {
+        sut.status = .Idle
+    }
+
+    fn apply(mut sut: Self, action: LifecycleAction) fails { verify.Refused } {
+        let next = lifecycle_step(sut.status, action)
+        let .Some(status) = next else { fail verify.Refused {} }
+        sut.status = status
+    }
+
+    fn observe(sut: Self) -> SyncStatus {
+        sut.status.clone()
+    }
+}
+
+test "window lifecycle model is exhaustive and matches its transitions" {
+    let spec = verify.spec<LifecycleModel, SyncStatus, LifecycleAction>(LifecycleModel {})
+    let space = spec.explore(.{ name: "window_lifecycle", deadlock: true })
+    spec.conform(space, mut LifecycleSut {}, .{ name: "window_lifecycle" })
+}
+
+test "settings round-trip through a simulated host" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        std.sim.Env.seed(1)
+        std.sim.Env.set_var("HOME", "/Users/test")
+        let prefs = Settings { source: "/Users/test/Music", target: "/sdcard/AndroidSync", prune: false }
+        save(prefs)?
+        let loaded = load_settings()
+        assert loaded.source == prefs.source && loaded.target == prefs.target && loaded.prune == prefs.prune
+        std.sys.write_text("${data_dir()}/settings.json", "not json")?
+        let fallback = load_settings()
+        assert fallback.source.is_empty() && fallback.prune
+    }
+}
+
+test "malformed progress lines surface an error and a valid line recovers" {
+    let s = Window { prefs: Settings {} }
+    s.status = running_status()
+    apply_bytes(mut s, std.bytes.of_str("not json\n"))
+    assert s.status is .Running { message: "Invalid progress message from worker.", .. }
+    let event = WorkerEvent.Progress { message: "still working" }
+    apply_bytes(mut s, std.bytes.of_str("${std.json.encode(event)}\n"))
+    assert status_text(s.status) == "still working"
 }

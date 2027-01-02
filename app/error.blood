@@ -1,0 +1,52 @@
+namespace androidsync
+
+// Application-facing failures. Library and OS errors are classified once at
+// the worker boundary so UI state and retry behavior never depend on wording.
+@derive(Eq, Show)
+priv enum SyncError {
+    UsbBusy { message: str }
+    InvalidInput { message: str }
+    ProtocolFailure { message: str }
+    RemoteFailure { message: str }
+    Unsupported { message: str }
+    Disconnected
+    IoFailure { message: str }
+    InvalidSettings
+}
+
+priv fn classify_remote(message: str) -> SyncError {
+    if message == "libusb error -3" {
+        .UsbBusy { message: "USB interface busy or access denied. Quit other Android tools or stop the local ADB server." }
+    } else if message.starts_with("ADB USB interface busy") {
+        .UsbBusy { message: message.clone() }
+    } else {
+        .RemoteFailure { message: message.clone() }
+    }
+}
+
+priv fn map_adb_error(error: adb.client.Error) -> SyncError {
+    match error {
+        .Protocol { message } => .ProtocolFailure { message: message.clone() }
+        .Disconnected => .Disconnected
+        .Remote { message } => classify_remote(message)
+        .Invalid { message } => .InvalidInput { message: message.clone() }
+        .Unsupported { message } => .Unsupported { message: message.clone() }
+    }
+}
+
+priv fn io_failure(kind: std.sys.IoKind, path: str) -> SyncError {
+    .IoFailure { message: "I/O error   $kind $path" }
+}
+
+priv fn sync_error_message(error: SyncError) -> str {
+    match error {
+        .UsbBusy { message } | .InvalidInput { message } | .ProtocolFailure { message } |
+        .RemoteFailure { message } | .Unsupported { message } | .IoFailure { message } => message.clone()
+        .Disconnected => "The Android device disconnected."
+        .InvalidSettings => "Invalid sync settings."
+    }
+}
+
+priv fn usb_busy(error: SyncError) -> bool {
+    error is .UsbBusy { .. }
+}

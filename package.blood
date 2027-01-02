@@ -15,7 +15,7 @@ Package {
     }
     src: "app"
     deps: [
-        Dep { name: "adb.client", source: .Git { url: "https://github.com/milesegan/blood-adb-client", rev: "4eb5e2f1a9a277591a0e9461669d431559bcf3ab", path: "blood" }, allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler] }
+        Dep { name: "adb.client", source: .Git { url: "https://github.com/milesegan/blood-adb-client", rev: "4eb5e2f1a9a277591a0e9461669d431559bcf3ab", path: "blood" }, allow_ffi: true, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock] }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "motion", source: .Blood }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
@@ -23,4 +23,5 @@ Package {
     grants: [
         Grant { via: ["adb.client", "log"], source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
     ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

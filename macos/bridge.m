@@ -23,6 +23,14 @@ void android_runtime(void) {
 static NSTask *worker;
 static NSFileHandle *progress;
 
+// Keep these aligned with worker_result() in app/window.blood.
+enum {
+    WORKER_SUCCESS = -1,
+    WORKER_FAILED = -2,
+    WORKER_USB_BUSY = -3,
+    WORKER_INTERRUPTED = -4,
+};
+
 int32_t android_choose(char *out, size_t capacity) {
     @autoreleasepool {
         NSOpenPanel *panel = [NSOpenPanel openPanel];
@@ -60,19 +68,19 @@ int32_t android_start(const char *bytes, size_t length, int32_t preview, int32_t
 
 // Positive values are bytes, zero means still running, negative means exited.
 int32_t android_poll(char *out, size_t capacity) {
-    if (!worker) return -4;
+    if (!worker) return WORKER_INTERRUPTED;
     ssize_t n = read(progress.fileDescriptor, out, capacity);
     if (n > 0) return (int32_t)n;
     // The worker can write its last line and exit between read and isRunning.
     // Don't discard unread bytes on EAGAIN. Wait for EOF and the exit status.
     if (n < 0 && (errno == EAGAIN || errno == EINTR)) return 0;
     if (worker.running) return 0;
-    int32_t code = -4; // interrupted, unreadable pipe or unexpected exit
+    int32_t code = WORKER_INTERRUPTED; // interrupted, unreadable pipe or unexpected exit
     if (n == 0 && worker.terminationReason == NSTaskTerminationReasonExit) {
         switch (worker.terminationStatus) {
-            case 0: code = -1; break; // success
-            case 1: code = -2; break; // reported error
-            case 3: code = -3; break; // USB interface busy
+            case 0: code = WORKER_SUCCESS; break;
+            case 1: code = WORKER_FAILED; break;
+            case 3: code = WORKER_USB_BUSY; break;
         }
     }
     [progress closeFile];

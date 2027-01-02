@@ -64,9 +64,11 @@ Cancel stops the worker process. Files already transferred stay on the phone.
   One USB multiplexer carries shell commands and streaming sync frames.
   No ADB CLI is required. The client uses OpenSSL for authentication.
 - [The macOS bridge](macos/bridge.m) wraps the system folder picker and
-  launches the same Blood executable as a cancellable worker. Progress
-  travels over a pipe. The app reuses existing ADB keys and stores its
-  settings under `~/Library/Application Support/com.miles.android-sync`.
+  launches the same Blood executable as a cancellable worker. Typed JSON-line
+  progress events travel over a pipe. The app reuses existing ADB keys and
+  stores its settings under `~/Library/Application Support/com.miles.android-sync`.
+- Tests include property checks for path normalization, quoting and planning,
+  plus an exhaustive model of the window's sync lifecycle.
 
 ## Publishing a release
 

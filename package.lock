@@ -16,7 +16,7 @@ Lock {
       hash: "blake3:db49ae670cac356ca54db3e29e064b7298dc024003e3f780916039a352d7fbce"
       path: "blood"
       deps: ["log"]
-      caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+      caps: [.Clock, .Env, .Fs, .Net, .Process, .Stdio, .Tty]
       allow_ffi: true
     }
     LockedDep {
@@ -117,6 +117,16 @@ Lock {
       commit: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
       hash: "blake3:af5bfe939b4dddacb9a910e3bdeb1a7caf8ab304218b64d25d1350fd54d75646"
       path: "pkg/ui/tokens"
+    }
+    LockedDep {
+      name: "verify"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.30"
+      commit: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+      hash: "blake3:1d51e4a7b07146efa5da59b147a654fb5365c3b8f05d533f193259522ed531b1"
+      path: "pkg/verify"
+      test_only: true
     }
   ]
 }

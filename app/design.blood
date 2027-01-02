@@ -4,6 +4,20 @@ priv const MINT: u32 = 0x68e5ae
 priv const INK: u32 = 0xf3f5f5
 priv const MUTED: u32 = 0xa4acb5
 priv const LINE: u32 = 0x35393e
+priv const BG: u32 = 0x16191d
+priv const PANEL: u32 = 0x22262b
+priv const FIELD_HOVER: u32 = 0x30353a
+priv const BUTTON: u32 = 0x363b42
+priv const BUTTON_HOVER: u32 = 0x434951
+priv const TRACK_OFF: u32 = 0x52585f
+priv const THUMB_ON: u32 = 0x10382b
+priv const WARNING: u32 = 0xffb090
+priv const PRIMARY_INK: u32 = 0x0a2b20
+priv const PRIMARY_HOVER: u32 = 0x86efc0
+priv const PRIMARY_PRESSED: u32 = 0x4dcc98
+priv const RUNNING_BG: u32 = 0x343a40
+priv const RUNNING_HOVER: u32 = 0x424950
+priv const RUNNING_PRESSED: u32 = 0x292e33
 
 priv fn rgb(value: u32) -> ui.Color { ui.Color.from_rgb(value, 1.0) }
 
@@ -39,7 +53,7 @@ priv fn path_row(mut v: ui.View<Action>, source: bool, path: str, running: bool)
             v.text("label", label, v.style(type_style(12.0, ui.FACE_MEDIUM, MUTED)))
             let input = v.style(ui.Style {
                 bg: .Some(ui.Color.clear())
-                hover_bg: .Some(rgb(0x30353a))
+                hover_bg: .Some(rgb(FIELD_HOVER))
                 caret_ink: .Some(rgb(MINT))
                 radius: 5.0
                 pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
@@ -56,7 +70,7 @@ priv fn path_row(mut v: ui.View<Action>, source: bool, path: str, running: bool)
         }
         if source && !running {
             let button = v.style(ui.Style {
-                bg: .Some(rgb(0x363b42)), hover_bg: .Some(rgb(0x434951))
+                bg: .Some(rgb(BUTTON)), hover_bg: .Some(rgb(BUTTON_HOVER))
                 radius: 7.0, text_align: .Some(.Center)
                 ..type_style(13.0, ui.FACE_MEDIUM, INK)
             })
@@ -67,7 +81,7 @@ priv fn path_row(mut v: ui.View<Action>, source: bool, path: str, running: bool)
             v.stack("edit", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0) }) { mut v =>
                 let edit = v.style(ui.Style {
                     bg: .Some(ui.Color.clear()), color: .Some(ui.Color.clear())
-                    hover_bg: .Some(rgb(0x363b42)), radius: 6.0
+                    hover_bg: .Some(rgb(BUTTON)), radius: 6.0
                 })
                 v.button_box("focus", "Edit phone folder", .Fill, .Fill, edit, .Edit(field))
                 v.col("glyph", ui.Box { h: .Fill }.with_pad_all(7.0)) { mut v =>
@@ -103,14 +117,14 @@ priv fn option(mut v: ui.View<Action>, title: str, hint: str, on: bool, locked: 
                 v.text_box("hint", hint, .Fill, .Hug, sub)
             }
             let track = v.style(ui.Style {
-                bg: .Some(rgb(if on { MINT } else { 0x52585f }))
+                bg: .Some(rgb(if on { MINT } else { TRACK_OFF }))
                 corners: .Capsule, focus_for: owner, opacity: if locked { 0.5 } else { 1.0 }
                 transition: .Curve(motion.SNAP.enter)
             })
             v.row("track", ui.Box { w: .Fixed(38.0), h: .Fixed(22.0), style: track }.with_pad_all(3.0)) { mut v =>
                 if on { v.spacer("leading", .Fill, .Fill) }
                 let thumb = v.style(ui.Style {
-                    bg: .Some(rgb(if on { 0x10382b } else { INK })), corners: .Circle
+                    bg: .Some(rgb(if on { THUMB_ON } else { INK })), corners: .Circle
                     transition: .Curve(motion.SNAP.enter)
                 })
                 v.rect("thumb", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: thumb })
@@ -119,18 +133,39 @@ priv fn option(mut v: ui.View<Action>, title: str, hint: str, on: bool, locked: 
     }
 }
 
+priv fn is_running(s: Window) -> bool {
+    s.status is .Running { .. }
+}
+
+priv fn result_message(result: SyncResult) -> str {
+    match result {
+        .Message { message } => message.clone()
+        .Preview { copies, bytes, removes } => "Preview   $copies to copy  ·  $bytes bytes  ·  $removes to delete"
+        .Synced { copies, bytes, removes } => "Synced   $copies copied  ·  $bytes bytes  ·  $removes deleted"
+    }
+}
+
 priv fn feedback(s: Window, mut v: ui.View<Action>) {
-    let idle = s.status.is_empty()
-    let warning = s.failed || s.status == "Could not save settings."
-    let color = if warning { 0xffb090u32 } else if idle { MUTED } else { MINT }
-    let icon = if s.status == "Sync cancelled." { "xmark.circle" }
-        else if warning { "exclamationmark.triangle" } else if s.running { "arrow.triangle.2.circlepath" }
-        else if idle { "info.circle" } else if s.preview { "eye" } else { "checkmark.circle" }
-    let message = if !idle { s.status.clone() }
-        else if s.prefs.source.is_empty() { "Connect your phone over USB and enable USB debugging." }
-        else if s.preview { "Preview won’t change any files on your phone." }
-        else if s.prefs.prune { "Preview first to see how many files would be deleted." }
-        else { "Only new and changed files will be copied." }
+    let idle = s.status is .Idle
+    let warning = s.status is .Failed { .. }
+    let color = if warning { WARNING } else if idle { MUTED } else { MINT }
+    let icon = match s.status {
+        .Cancelled => "xmark.circle"
+        .Failed { .. } => "exclamationmark.triangle"
+        .Running { .. } => "arrow.triangle.2.circlepath"
+        .Idle => "info.circle"
+        .Done { result: .Preview { .. } } => "eye"
+        .Done { .. } => "checkmark.circle"
+    }
+    let message = match s.status {
+        .Idle => if s.prefs.source.is_empty() { "Connect your phone over USB and enable USB debugging." }
+            else if s.preview { "Preview won’t change any files on your phone." }
+            else if s.prefs.prune { "Preview first to see how many files would be deleted." }
+            else { "Only new and changed files will be copied." }
+        .Running { message, .. } | .Failed { message, .. } => message.clone()
+        .Cancelled => "Sync cancelled."
+        .Done { result } => result_message(result)
+    }
     v.row("status", ui.Box { gap: 8.0, align: .Center, min_h: 36.0 }) { mut v =>
         symbol(mut v, icon, 16.0, color)
         let ink = if idle { MUTED } else { color }
@@ -139,40 +174,42 @@ priv fn feedback(s: Window, mut v: ui.View<Action>) {
 }
 
 priv fn footer(s: Window, mut v: ui.View<Action>) {
-    let retry = s.usb_busy
-    let label = if s.running { "Cancel" }
+    let running = is_running(s)
+    let retry = s.status is .Failed { usb_busy: true, .. }
+    let label = if running { "Cancel" }
         else if retry { if s.preview { "Stop adb and preview" } else { "Stop adb and sync" } }
         else if s.prefs.source.is_empty() { "Choose Mac folder…" }
         else if s.preview { "Preview sync" } else { "Start sync" }
-    let action: Action = if s.running { .Cancel } else if retry { .Retry }
+    let action: Action = if running { .Cancel } else if retry { .Retry }
         else if s.prefs.source.is_empty() { .Choose } else { .Start }
     let primary = v.style(ui.Style {
-        bg: .Some(rgb(if s.running { 0x343a40 } else { MINT }))
-        hover_bg: .Some(rgb(if s.running { 0x424950 } else { 0x86efc0 }))
-        pressed_bg: .Some(rgb(if s.running { 0x292e33 } else { 0x4dcc98 }))
+        bg: .Some(rgb(if running { RUNNING_BG } else { MINT }))
+        hover_bg: .Some(rgb(if running { RUNNING_HOVER } else { PRIMARY_HOVER }))
+        pressed_bg: .Some(rgb(if running { RUNNING_PRESSED } else { PRIMARY_PRESSED }))
         radius: 10.0, text_align: .Some(.Center)
         pad: ui.Insets { left: 8.0, top: 12.0, right: 8.0, bottom: 12.0 }
-        ..type_style(15.0, ui.FACE_SEMIBOLD, if s.running { INK } else { 0x0a2b20 })
+        ..type_style(15.0, ui.FACE_SEMIBOLD, if running { INK } else { PRIMARY_INK })
     })
     v.button_box("action", label, .Fill, .Fixed(44.0), primary, move action)
 }
 
 priv fn draw(s: Window, mut v: ui.View<Action>) {
-    let panel = v.style(ui.Style { bg: .Some(rgb(0x22262b)), border: .Some(rgb(LINE)), radius: 14.0, border_w: 1.0 })
-    let bg = v.style(ui.Style { bg: .Some(rgb(0x16191d)) })
+    let running = is_running(s)
+    let panel = v.style(ui.Style { bg: .Some(rgb(PANEL)), border: .Some(rgb(LINE)), radius: 14.0, border_w: 1.0 })
+    let bg = v.style(ui.Style { bg: .Some(rgb(BG)) })
     let gutter: f32 = if v.width() < 420.0 { 14.0 } else { 24.0 }
     let pad = ui.Insets { left: gutter, right: gutter, top: 35.0, bottom: 22.0 }
     v.col("window", ui.Box { h: .Fill, gap: 14.0, style: bg, pad }) { mut v =>
         header(mut v)
         v.scroll("form", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
             v.col("paths", ui.Box { style: panel }.with_pad_xy(16.0, 0.0)) { mut v =>
-                path_row(mut v, true, s.prefs.source, s.running)
+                path_row(mut v, true, s.prefs.source, running)
                 rule(mut v)
-                path_row(mut v, false, s.prefs.target, s.running)
+                path_row(mut v, false, s.prefs.target, running)
             }
             v.col("options", ui.Box {}) { mut v =>
-                option(mut v, "Delete extra files", "Remove files from the phone that aren’t on this Mac.", s.prefs.prune, s.running, .Prune)
-                option(mut v, "Preview only", "Check for changes without copying or deleting.", s.preview, s.running, .Preview)
+                option(mut v, "Delete extra files", "Remove files from the phone that aren’t on this Mac.", s.prefs.prune, running, .Prune)
+                option(mut v, "Preview only", "Check for changes without copying or deleting.", s.preview, running, .Preview)
             }
         }
         rule(mut v)

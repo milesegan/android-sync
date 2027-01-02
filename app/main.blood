@@ -1,30 +1,27 @@
 namespace androidsync
 
-priv fn worker(args: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, adb.client.DirectCapabilities } {
-    let message = try {
+priv fn worker(args: Vec<str>) -> u8 needs { std.sys.Clock, Progress, adb.client.DirectCapabilities } {
+    let error = try {
         let prefs = std.json.decode<Settings>(args[1])?
         if args[0].starts_with("--retry-") {
             report("Stopping the local ADB server…")?
             adb.client.Server.local().kill()?
-            std.sys.Clock.sleep(std.time.Duration { ns: 350000000 })
+            std.sys.Clock.sleep(std.time.millis(350))
         }
         sync(prefs, args[0].ends_with("preview"))?
         return 0
     } catch {
-        adb.client.Error.Protocol(reason) | adb.client.Error.Remote(reason) | adb.client.Error.Invalid(reason) | adb.client.Error.Unsupported(reason) => reason.clone()
-        adb.client.Error.Disconnected => "The Android device disconnected."
-        std.sys.IoError { kind, path } => "I/O error   $kind $path"
-        std.json.Bad { .. } => "Invalid sync settings."
+        std.sys.IoError { kind, path } => io_failure(kind, path)
+        std.json.Bad { .. } => SyncError.InvalidSettings
+        error => map_adb_error(error)
     }
-    let detail = if message == "libusb error -3" {
-        "USB interface busy or access denied. Quit other Android tools or stop the local ADB server."
-    } else { message.clone() }
-    report(detail) catch { std.sys.IoError { .. } => return 2 }
-    if message == "libusb error -3" || message.starts_with("ADB USB interface busy") { 3 } else { 1 }
+    let message = sync_error_message(error)
+    report(message) catch { std.sys.IoError { .. } => return 2 }
+    if usb_busy(error) { 3 } else { 1 }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, adb.client.NativeTransport, adb.client.NativeBridges, std.Log.Null, ui.WindowHost, Mac } {
+    provide { std.sys.Host, std.os.Libc, adb.client.NativeTransport, adb.client.NativeBridges, std.Log.Null, Progress.Stdio, ui.WindowHost, Mac } {
         let args = std.os.args()
         if !args.is_empty() {
             let modes: Vec<str> = ["--preview", "--sync", "--retry-preview", "--retry-sync"]

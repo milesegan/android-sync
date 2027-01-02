@@ -105,3 +105,114 @@ test "pending-media query quotes the exact directory range" {
     assert query.ends_with(adb.client.shell_quote(bounds))
     assert query.contains("query-arg-limit:i:1")
 }
+
+priv fn canonical_absolute(path: str) -> bool {
+    path.starts_with("/") && !path.contains("//") && !path.contains("\\") &&
+    !(path.len() > 1 && path.ends_with("/")) && !path.contains("/../") &&
+    !path.ends_with("/..") && path != "/.."
+}
+
+priv fn count_quotes(s: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == '\'' { count += 1 }
+    }
+    count
+}
+
+priv fn draw_manifest(mut t: std.Tape) -> str {
+    let paths = ["song", "Track 1", "Music/Album", "it's 100%_live", "café/日本", "dir", "Old/Sub", "link"]
+    let out = ""
+    for i in 0..paths.len() {
+        let choice = t.pick(4)
+        if choice == 0 { continue }
+        let kind = if choice == 1 { "f" } else if choice == 2 { "d" } else { "x" }
+        let size = if choice == 1 { t.uint_span(0, 100) } else { 0 }
+        let time = if choice == 1 { t.uint_span(0, 100) } else { 0 }
+        out.push("$kind\t$size\t$time\t${paths[i]}\x00")
+    }
+    out
+}
+
+test "normalized paths are canonical and idempotent" {
+    verify.property(name: "normalize_canonical", seed: 17, trials: 200, shrink_replays: 256) { mut t =>
+        let raw = t.ascii(32)
+        if raw.trim().is_empty() { return true }
+        let maybe: Option<str> = try normalize(raw)
+        let .Some(normalized) = maybe else { return false }
+        if !canonical_absolute(normalized) { return false }
+        let again: Option<str> = try normalize(normalized)
+        let .Some(again) = again else { return false }
+        again == normalized
+    }
+}
+
+test "protected directories stay protected under case changes" {
+    verify.property(name: "protected_case", seed: 29, trials: 200, shrink_replays: 256) { mut t =>
+        let roots = ["/sdcard", "/storage/emulated/0", "/storage/self/primary", "/mnt/sdcard", "/data/local/tmp", "/sdcard/Android"]
+        let root = roots[t.uint_span(0, roots.len() - 1)]
+        if !protected(root) { return false }
+        if !protected(std.text.ascii_upper_str(root)) || !protected(std.text.ascii_lower_str(root)) { return false }
+        if !(root.ends_with("/Android")) {
+            if protected("$root/Music") { return false }
+        }
+        true
+    }
+}
+
+test "SQL literals and pending queries quote arbitrary path text" {
+    verify.property(name: "sql_quoting", seed: 41, trials: 200, shrink_replays: 256) { mut t =>
+        let value = t.ascii(32)
+        let literal = sql_literal(value)
+        let quotes = count_quotes(value)
+        if literal.byte(0) != '\'' || literal.byte(literal.len() - 1) != '\'' { return false }
+        if count_quotes(literal) != quotes * 2 + 2 { return false }
+        let filter = pending_filter(value)
+        let query = pending_query(value)
+        filter.contains(sql_literal("$value/")) && filter.contains(sql_literal("${value}0")) &&
+            query.contains("query-arg-limit:i:1") && query.contains(adb.client.shell_quote(filter))
+    }
+}
+
+test "plans are disjoint and account for every copied byte" {
+    verify.property(name: "compare_plan", seed: 53, trials: 200, shrink_replays: 256) { mut t =>
+        let local_maybe: Option<Tree> = try manifest(draw_manifest(mut t))
+        let .Some(local) = local_maybe else { return false }
+        let phone_maybe: Option<Tree> = try manifest(draw_manifest(mut t))
+        let .Some(phone) = phone_maybe else { return false }
+        let prune = t.bool()
+        let plan_maybe: Option<Plan> = try compare(local, phone, prune)
+        let .Some(plan) = plan_maybe else { return true }
+        if !prune && (!plan.remove.is_empty() || !plan.empty.is_empty()) { return false }
+        let remove_keys: Set<str> = Set.new()
+        for path in plan.remove {
+            let key = std.text.lower(path)
+            if !remove_keys.insert(key.clone()) { return false }
+            let .Some(item) = phone.items.get_view(key) else { return false }
+            if !(item.kind is .File) { return false }
+        }
+        let empty_keys: Set<str> = Set.new()
+        for path in plan.empty {
+            let key = std.text.lower(path)
+            if !empty_keys.insert(key.clone()) { return false }
+            let .Some(item) = phone.items.get_view(key) else { return false }
+            if !(item.kind is .Dir) { return false }
+            if remove_keys.contains(key) { return false }
+        }
+        let total: u64 = 0
+        for path in plan.dirs {
+            let key = std.text.lower(path)
+            let .Some(item) = local.items.get_view(key) else { return false }
+            if !(item.kind is .Dir) { return false }
+            if remove_keys.contains(key) { return false }
+        }
+        for path in plan.copies {
+            let key = std.text.lower(path)
+            let .Some(item) = local.items.get_view(key) else { return false }
+            if !(item.kind is .File) { return false }
+            if remove_keys.contains(key) { return false }
+            total += item.size
+        }
+        total == plan.bytes
+    }
+}

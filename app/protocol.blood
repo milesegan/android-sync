@@ -1,0 +1,19 @@
+namespace androidsync
+
+// Structured progress protocol between the worker process and the UI.
+@derive(std.Json, Eq, Show)
+priv enum WorkerEvent {
+    Progress { message: str }
+    Preview { copies: u64, bytes: u64, removes: u64 }
+    Synced { copies: u64, bytes: u64, removes: u64 }
+}
+
+priv service Progress {
+    fn emit(event: WorkerEvent) fails { std.sys.IoError }
+}
+
+pub layer Progress.Stdio: Progress needs { std.sys.Stdio } {
+    fn emit(event: WorkerEvent) fails { std.sys.IoError } {
+        std.sys.Stdio.write_out("${std.json.encode(event)}\n")?
+    }
+}

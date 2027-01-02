@@ -7,7 +7,7 @@ priv struct Settings {
     prune: bool = true
 }
 
-priv fn normalize(path: str) -> str fails { adb.client.Error } {
+priv fn normalize(path: str) -> str fails { adb.client.Error } ensures { r => r.len() > 0 && r.byte(0) == '/' } {
     if path.trim().is_empty() || path.contains("\x00") {
         fail .Invalid("Enter a folder on the phone.")
     }
@@ -24,7 +24,7 @@ priv fn normalize(path: str) -> str fails { adb.client.Error } {
     "/$suffix"
 }
 
-priv fn protected(path: str) -> bool {
+priv fn protected(path: str) -> bool requires path.len() > 0 && path.byte(0) == '/' {
     let p = std.text.lower(path)
     let parts = p.split("/")
     if parts.len() <= 2 { return true }

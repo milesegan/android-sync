@@ -1,16 +1,30 @@
 namespace androidsync
 
-priv fn report(message: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out("${message.replace("\n", " ")}\n")?
+priv fn report(message: str) needs { Progress } fails { std.sys.IoError } {
+    Progress.emit(WorkerEvent.Progress { message: message.replace("\n", " ") })?
+}
+
+// A linear handle makes the sync channel's close obligation explicit.
+priv linear struct SyncChannel {
+    id: u32
+}
+
+priv fn open_channel(mut link: adb.client.Multiplexer, service: str) -> SyncChannel needs { std.sys.Net } fails { adb.client.Error, std.sys.IoError } {
+    SyncChannel { id: link.open(service)? }
+}
+
+priv fn close_channel(mut link: adb.client.Multiplexer, move channel: SyncChannel) needs { std.sys.Net } fails { adb.client.Error, std.sys.IoError } {
+    let SyncChannel { id } = move channel
+    link.close_channel(id)?
 }
 
 // exec: avoids a terminal translating filenames or newlines. Require the
 // success trailer even if adbd closes the channel without returning an error.
 priv fn shell(mut link: adb.client.Multiplexer, command: str) -> str needs { std.sys.Net } fails { adb.client.Error, std.sys.IoError } {
-    let id = link.open("exec:( $command ) && printf 'SYNC_OK'")?
+    let channel = open_channel(mut link, "exec:( $command ) && printf 'SYNC_OK'")?
+    defer close_channel(mut link, move channel)?
     let data = std.bytes.Bytes.new()
-    while link.recv(id, mut data, 65536)? > 0 {}
-    link.close_channel(id)?
+    while link.recv(channel.id, mut data, 65536)? > 0 {}
     let result = data.to_str() catch { _ => fail .Protocol("Invalid UTF-8 from phone.") }
     if !result.ends_with("SYNC_OK") { fail .Remote("Phone command failed. ${result.trim()}") }
     result[0..result.len() - 7].clone()
@@ -43,15 +57,15 @@ priv fn check_source(item: Entry, current: std.sys.Stat) fails { adb.client.Erro
 
 // SyncSession owns a separate connection. Frame SEND on our multiplexed
 // connection instead so every operation targets the same authorized phone.
-priv fn upload(mut link: adb.client.Multiplexer, id: u32, source: str, dest: str, item: Entry) needs { std.sys.Fs, std.sys.Net } fails { adb.client.Error, std.sys.IoError } {
+priv fn upload(mut link: adb.client.Multiplexer, channel: SyncChannel, source: str, dest: str, item: Entry) needs { std.sys.Fs, std.sys.Net } fails { adb.client.Error, std.sys.IoError } {
     let fd = std.sys.Fs.open(source, .ReadNonBlockNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)
     check_source(item, std.sys.Fs.stat_fd(fd)?)?
-    link.send(id, adb.client.sync_frame("SEND", "$dest,33188")?)?
+    link.send(channel.id, adb.client.sync_frame("SEND", "$dest,33188")?)?
     let block = std.bytes.Bytes.with_capacity(65536)
     let count: u64 = 0
     while std.sys.Fs.read_some(fd, mut block)? > 0 {
-        link.send(id, adb.client.sync_frame("DATA", block)?)?
+        link.send(channel.id, adb.client.sync_frame("DATA", block)?)?
         count += block.len()
         block.clear()
     }
@@ -62,10 +76,10 @@ priv fn upload(mut link: adb.client.Multiplexer, id: u32, source: str, dest: str
     }
     block.push_str("DONE")
     block.push_u32_le(std.num.min(item.time, 4294967295).to_u32())
-    link.send(id, block)?
+    link.send(channel.id, block)?
     block.clear()
     while block.len() < 8 {
-        if link.recv(id, mut block, 8 - block.len())? == 0 { fail .Disconnected }
+        if link.recv(channel.id, mut block, 8 - block.len())? == 0 { fail .Disconnected }
     }
     if block.view_of() != b"OKAY\x00\x00\x00\x00" { fail .Remote("Upload failed. $dest") }
 }
@@ -103,17 +117,20 @@ priv fn publish_batch(mut link: adb.client.Multiplexer, batch: str, bulk: bool) 
     false
 }
 
-priv fn sql_literal(value: str) -> str {
+priv fn sql_literal(value: str) -> str ensures { r => r.len() >= 2 && r.byte(0) == '\'' && r.byte(r.len() - 1) == '\'' } {
     "'${value.replace("'", "''")}'"
 }
 
 // '/' sorts immediately before '0'. Use a range rather than LIKE so folder
 // names containing percent or underscore cannot match another directory.
-priv fn pending_query(root: str) -> str {
+priv fn pending_filter(root: str) -> str ensures { f => f.len() >= 32 } {
     let start = sql_literal("$root/")
     let end = sql_literal("${root}0")
-    let filter = "_data COLLATE NOCASE >= $start AND _data COLLATE NOCASE < $end AND $PENDING"
-    "content query --uri $FILES --projection _id --extra 'android\\:query-arg-match-pending:i:1' --extra 'android\\:query-arg-limit:i:1' --where ${adb.client.shell_quote(filter)}"
+    "_data COLLATE NOCASE >= $start AND _data COLLATE NOCASE < $end AND $PENDING"
+}
+
+priv fn pending_query(root: str) -> str ensures { r => r.len() >= 32 } {
+    "content query --uri $FILES --projection _id --extra 'android\\:query-arg-match-pending:i:1' --extra 'android\\:query-arg-limit:i:1' --where ${adb.client.shell_quote(pending_filter(root))}"
 }
 
 priv fn publish(mut link: adb.client.Multiplexer, root: str, local: Tree, copied: bool) needs { std.sys.Net } fails { adb.client.Error, std.sys.IoError } {
@@ -172,7 +189,7 @@ priv fn identity() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.
     path
 }
 
-priv fn sync(prefs: Settings, preview: bool) needs { std.sys.Stdio, adb.client.DirectCapabilities } fails { adb.client.Error, std.sys.IoError } {
+priv fn sync(prefs: Settings, preview: bool) needs { Progress, adb.client.DirectCapabilities } fails { adb.client.Error, std.sys.IoError } {
     let root = normalize(prefs.target)?
     if prefs.prune && protected(root) { fail .Invalid("Deletion is disabled at storage roots. Choose a subfolder.") }
     if !prefs.source.starts_with("/") { fail .Invalid("Choose a folder on this Mac.") }
@@ -194,19 +211,21 @@ priv fn sync(prefs: Settings, preview: bool) needs { std.sys.Stdio, adb.client.D
     }
     let phone = listing(mut link, root)?
     let plan = compare(local, phone, prefs.prune)?
-    let counts = "${plan.copies.len()} to copy  ·  ${plan.bytes} bytes  ·  ${plan.remove.len()} to delete"
-    if preview { report("Preview   $counts")?; return }
+    if preview {
+        Progress.emit(WorkerEvent.Preview { copies: plan.copies.len(), bytes: plan.bytes, removes: plan.remove.len() })?
+        return
+    }
     let _ = shell(mut link, "mkdir -p ${adb.client.shell_quote(root)}")?
     apply_paths(mut link, "mkdir -p", root, plan.dirs)?
     if !plan.copies.is_empty() {
-        let id = link.open("sync:")?
+        let channel = open_channel(mut link, "sync:")?
+        defer close_channel(mut link, move channel)?
         for i in 0..plan.copies.len() {
             let path = plan.copies[i]
             let .Some(item) = local.items.get_view(std.text.lower(path)) else { fail .Invalid("Missing file metadata.") }
             report("Copying ${i + 1} of ${plan.copies.len()}   $path")?
-            upload(mut link, id, "${prefs.source}/$path", "$root/$path", item)?
+            upload(mut link, channel, "${prefs.source}/$path", "$root/$path", item)?
         }
-        link.close_channel(id)?
     }
     report("Updating the phone’s media library…")?
     publish(mut link, root, local, !plan.copies.is_empty())?
@@ -215,5 +234,5 @@ priv fn sync(prefs: Settings, preview: bool) needs { std.sys.Stdio, adb.client.D
         apply_paths(mut link, "rm -f", root, plan.remove)?
         apply_paths(mut link, "rmdir", root, plan.empty)?
     }
-    report("Synced   ${plan.copies.len()} copied  ·  ${plan.bytes} bytes  ·  ${plan.remove.len()} deleted")?
+    Progress.emit(WorkerEvent.Synced { copies: plan.copies.len(), bytes: plan.bytes, removes: plan.remove.len() })?
 }
