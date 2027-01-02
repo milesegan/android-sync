@@ -12,6 +12,8 @@ cp -L "$usb/lib/libusb-1.0.dylib" "$ssl/lib/libssl.dylib" "$ssl/lib/libcrypto.dy
 cp "$ssl/bin/openssl" "$bin/"
 cp "$usb/COPYING" "$resources/libusb-LICENSE.txt"
 cp "$ssl/LICENSE.txt" "$resources/OpenSSL-LICENSE.txt"
+# The package cache only contains the library subdirectory, so keep this license
+# copy in sync with the pinned adb.client revision.
 script_dir=$(cd "$(dirname "$0")" && pwd)
 cp "$script_dir/adb-client-LICENSE.txt" "$resources/adb-client-LICENSE.txt"
 chmod u+w "$lib/"*.dylib "$bin/openssl"

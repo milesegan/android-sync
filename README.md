@@ -55,20 +55,25 @@ Cancel stops the worker process. Files already transferred stay on the phone.
 
 ## Implementation
 
-- [Window](app/window.blood) uses Blood's `ui.app` and `ui.kit` for the
-  fields, switches, progress, and sync controls.
+- [Window](app/window.blood) and [Design](app/design.blood) use Blood's
+  `ui.app`, `ui`, and `motion` for the fields, switches, progress, and sync
+  controls.
 - [Planning](app/plan.blood) compares size and modification time with a
   one-second tolerance. Preview and sync share the same plan.
 - [Transfers](app/transfer.blood) import
   [blood-adb-client](https://github.com/milesegan/blood-adb-client) directly.
   One USB multiplexer carries shell commands and streaming sync frames.
   No ADB CLI is required. The client uses OpenSSL for authentication.
+- [The protocol](app/protocol.blood) defines typed JSON-line worker events and
+  the progress service. [Errors](app/error.blood) classify ADB and I/O failures
+  once at the worker boundary.
 - [The macOS bridge](macos/bridge.m) wraps the system folder picker and
-  launches the same Blood executable as a cancellable worker. Typed JSON-line
-  progress events travel over a pipe. The app reuses existing ADB keys and
-  stores its settings under `~/Library/Application Support/com.miles.android-sync`.
-- Tests include property checks for path normalization, quoting and planning,
-  plus an exhaustive model of the window's sync lifecycle.
+  launches the same Blood executable as a cancellable worker. The app reuses
+  existing ADB keys and stores its settings under
+  `~/Library/Application Support/com.miles.android-sync`.
+- `blood test` runs unit tests, property checks for path normalization, quoting
+  and planning, a simulated-host settings test, and an exhaustive model of the
+  window's sync lifecycle.
 
 ## Publishing a release
 
@@ -82,7 +87,8 @@ Push a new numeric version tag such as `v2.0.0` on the desired main commit to
 publish. The tag supplies the app version. GitHub Actions signs the nested
 binaries, app and disk image with Developer ID, submits the DMG to Apple,
 staples and validates the notarization ticket, then publishes the DMG and
-its SHA-256 checksum to GitHub Releases.
+its SHA-256 checksum to GitHub Releases. The bundled app includes the libusb,
+OpenSSL, and blood-adb-client license texts in its Resources folder.
 
 If Apple silicon runners are unavailable, run the workflow on main with
 `promote_tag` set to the existing version tag. An Intel Mac runner signs and
